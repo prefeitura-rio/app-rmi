@@ -235,10 +235,14 @@ func main() {
 			citizen.PUT("/:cpf/optin", middleware.RequireOwnCPF(), handlers.UpdateOptIn)
 			citizen.POST("/:cpf/phone/validate", middleware.RequireOwnCPF(), handlers.ValidatePhoneVerification)
 			citizen.GET("/:cpf/legal-entities", middleware.RequireOwnCPF(), handlers.GetLegalEntities)
-			citizen.GET("/:cpf/pets", middleware.RequireOwnCPF(), handlers.GetPets)
-			citizen.POST("/:cpf/pets", middleware.RequireOwnCPF(), handlers.RegisterPet)
-			citizen.GET("/:cpf/pets/:pet_id", middleware.RequireOwnCPF(), handlers.GetPet)
-			citizen.GET("/:cpf/pets/stats", middleware.RequireOwnCPF(), handlers.GetPetStats)
+			registerPetRoutes(citizen, petRouteHandlers{
+				List:     handlers.GetPets,
+				Register: handlers.RegisterPet,
+				Get:      handlers.GetPet,
+				Stats:    handlers.GetPetStats,
+				Update:   handlers.UpdatePet,
+				Delete:   handlers.DeletePet,
+			})
 
 			// Mobilidade vehicles
 			citizen.GET("/:cpf/vehicles", middleware.RequireOwnCPF(), handlers.GetVehicles)
@@ -512,6 +516,27 @@ func jwtIssuerHost(issuer string) string {
 		return "(unparseable)"
 	}
 	return u.Host + strings.TrimRight(u.Path, "/")
+}
+
+// petRouteHandlers are the handlers of the citizen pet routes.
+type petRouteHandlers struct {
+	List     gin.HandlerFunc
+	Register gin.HandlerFunc
+	Get      gin.HandlerFunc
+	Stats    gin.HandlerFunc
+	Update   gin.HandlerFunc
+	Delete   gin.HandlerFunc
+}
+
+// registerPetRoutes registers the pet routes under the authenticated citizen group.
+// Every one of them requires the CPF of the path to be the caller's (RequireOwnCPF).
+func registerPetRoutes(citizen *gin.RouterGroup, h petRouteHandlers) {
+	citizen.GET("/:cpf/pets", middleware.RequireOwnCPF(), h.List)
+	citizen.POST("/:cpf/pets", middleware.RequireOwnCPF(), h.Register)
+	citizen.GET("/:cpf/pets/:pet_id", middleware.RequireOwnCPF(), h.Get)
+	citizen.PATCH("/:cpf/pets/:pet_id", middleware.RequireOwnCPF(), h.Update)
+	citizen.DELETE("/:cpf/pets/:pet_id", middleware.RequireOwnCPF(), h.Delete)
+	citizen.GET("/:cpf/pets/stats", middleware.RequireOwnCPF(), h.Stats)
 }
 
 // registerPhoneLookupRoutes registers GET /phone/:phone_number/status,

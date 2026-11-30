@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -9,12 +10,21 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.uber.org/zap"
 
 	"github.com/prefeitura-rio/app-rmi/internal/config"
 	"github.com/prefeitura-rio/app-rmi/internal/logging"
 	"github.com/prefeitura-rio/app-rmi/internal/models"
 	"github.com/prefeitura-rio/app-rmi/internal/observability"
+)
+
+var (
+	// ErrPetNotFound is returned when the CPF has no pet with the given ID.
+	ErrPetNotFound = errors.New("pet not found")
+	// ErrPetNotEditable is returned when the pet comes from the official (curated)
+	// registry, which the API does not change.
+	ErrPetNotEditable = errors.New("pet from the official registry cannot be modified")
 )
 
 // PetService handles pet business logic
@@ -178,7 +188,7 @@ func (s *PetService) GetPetByID(ctx context.Context, cpf string, petID int) (*mo
 	err = selfRegisteredCollection.FindOne(ctx, selfRegisteredFilter).Decode(&selfPet)
 	if err != nil {
 		if err == mongo.ErrNoDocuments {
-			return nil, fmt.Errorf("pet not found")
+			return nil, ErrPetNotFound
 		}
 		return nil, fmt.Errorf("failed to find self-registered pet: %w", err)
 	}
@@ -283,4 +293,67 @@ func (s *PetService) RegisterPet(ctx context.Context, cpf string, req *models.Pe
 		zap.String("pet_name", req.Name))
 
 	return selfPet.ToPet(), nil
+}
+
+// UpdatePet changes the fields of req in a self-registered pet of the CPF and returns
+// the updated pet. A curated pet returns ErrPetNotEditable; an unknown pet, or a pet
+// of another CPF, returns ErrPetNotFound.
+func (s *PetService) UpdatePet(ctx context.Context, cpf string, petID int, req *models.PetUpdateRequest) (*models.Pet, error) {
+	set := bson.M(req.SetFields())
+	if len(set) == 0 {
+		return nil, models.ErrPetUpdateEmpty
+	}
+	set["updated_at"] = time.Now()
+
+	collection := s.database.Collection(config.AppConfig.PetsSelfRegisteredCollection)
+	var updated models.SelfRegisteredPet
+	err := collection.FindOneAndUpdate(ctx,
+		bson.M{"_id": petID, "cpf": cpf},
+		bson.M{"$set": set},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&updated)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, s.missingSelfRegisteredPetError(ctx, cpf, petID)
+		}
+		return nil, fmt.Errorf("failed to update pet: %w", err)
+	}
+
+	s.logger.Info("updated self-registered pet",
+		observability.CPFField(cpf),
+		zap.Int("pet_id", petID),
+		zap.Int("fields_updated", len(set)-1))
+
+	return updated.ToPet(), nil
+}
+
+// DeletePet removes a self-registered pet of the CPF. A curated pet returns
+// ErrPetNotEditable; an unknown pet, or a pet of another CPF, returns ErrPetNotFound.
+func (s *PetService) DeletePet(ctx context.Context, cpf string, petID int) error {
+	collection := s.database.Collection(config.AppConfig.PetsSelfRegisteredCollection)
+	result, err := collection.DeleteOne(ctx, bson.M{"_id": petID, "cpf": cpf})
+	if err != nil {
+		return fmt.Errorf("failed to delete pet: %w", err)
+	}
+	if result.DeletedCount == 0 {
+		return s.missingSelfRegisteredPetError(ctx, cpf, petID)
+	}
+
+	s.logger.Info("deleted self-registered pet",
+		observability.CPFField(cpf),
+		zap.Int("pet_id", petID))
+
+	return nil
+}
+
+func (s *PetService) missingSelfRegisteredPetError(ctx context.Context, cpf string, petID int) error {
+	curatedCollection := s.database.Collection(config.AppConfig.PetCollection)
+	count, err := curatedCollection.CountDocuments(ctx, bson.M{"cpf": cpf, "pet.pet.id_animal": petID})
+	if err != nil {
+		return fmt.Errorf("failed to find curated pet: %w", err)
+	}
+	if count > 0 {
+		return ErrPetNotEditable
+	}
+	return ErrPetNotFound
 }
