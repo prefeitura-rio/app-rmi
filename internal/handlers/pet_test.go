@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ func setupPetHandlersTest(t *testing.T) (*gin.Engine, func()) {
 	router.GET("/citizen/:cpf/pets/:pet_id", GetPet)
 	router.GET("/citizen/:cpf/pets/stats", GetPetStats)
 	router.POST("/citizen/:cpf/pets", RegisterPet)
+	router.PATCH("/citizen/:cpf/pets/:pet_id", UpdatePet)
+	router.DELETE("/citizen/:cpf/pets/:pet_id", DeletePet)
 
 	// Clean up collections at start to ensure fresh state
 	_ = database.Collection(config.AppConfig.PetCollection).Drop(ctx)
@@ -494,5 +497,328 @@ func TestRegisterPet_BirthDateOutOfRange(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("self-registered pets after rejected requests = %d, want 0", count)
+	}
+}
+
+const (
+	petChangeOwnerCPF = "11144477735"
+	petChangeOtherCPF = "52998224725"
+)
+
+func petRequest(t *testing.T, router *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var req *http.Request
+	if body == "" {
+		req = httptest.NewRequest(method, path, nil)
+	} else {
+		req = httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w
+}
+
+func registerTestPet(t *testing.T, router *gin.Engine, cpf, name string) int {
+	t.Helper()
+	birthDate := time.Now().AddDate(-3, 0, 0).UTC().Truncate(time.Second)
+	neutered := false
+	body, err := json.Marshal(models.PetRegistrationRequest{
+		Name:              name,
+		SpeciesName:       "cachorro",
+		SexAbbreviation:   "F",
+		BirthDate:         &birthDate,
+		NeuteredIndicator: &neutered,
+		BreedName:         "SRD",
+		SizeName:          "Médio",
+		MicrochipNumber:   "000000000000001",
+	})
+	if err != nil {
+		t.Fatalf("marshal registration: %v", err)
+	}
+	w := petRequest(t, router, http.MethodPost, "/citizen/"+cpf+"/pets", string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("RegisterPet status = %d, want %d (body %s)", w.Code, http.StatusCreated, w.Body.String())
+	}
+	var pet models.Pet
+	if err := json.Unmarshal(w.Body.Bytes(), &pet); err != nil {
+		t.Fatalf("decode registered pet: %v", err)
+	}
+	if pet.ID == nil {
+		t.Fatal("registered pet has no id_animal")
+	}
+	return *pet.ID
+}
+
+func getTestPet(t *testing.T, router *gin.Engine, cpf string, petID int) (int, models.Pet) {
+	t.Helper()
+	w := petRequest(t, router, http.MethodGet, "/citizen/"+cpf+"/pets/"+strconv.Itoa(petID), "")
+	var pet models.Pet
+	if w.Code == http.StatusOK {
+		if err := json.Unmarshal(w.Body.Bytes(), &pet); err != nil {
+			t.Fatalf("decode pet: %v", err)
+		}
+	}
+	return w.Code, pet
+}
+
+func listTestPets(t *testing.T, router *gin.Engine, cpf string) models.PaginatedPets {
+	t.Helper()
+	w := petRequest(t, router, http.MethodGet, "/citizen/"+cpf+"/pets?page=1&per_page=10", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GetPets status = %d, want %d (body %s)", w.Code, http.StatusOK, w.Body.String())
+	}
+	var list models.PaginatedPets
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode pets: %v", err)
+	}
+	return list
+}
+
+func selfRegisteredPetCount(t *testing.T, router *gin.Engine, cpf string) int {
+	t.Helper()
+	w := petRequest(t, router, http.MethodGet, "/citizen/"+cpf+"/pets/stats", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GetPetStats status = %d, want %d (body %s)", w.Code, http.StatusOK, w.Body.String())
+	}
+	var stats models.PetStatsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	return stats.SelfRegisteredPetsCount
+}
+
+func insertCuratedTestPet(t *testing.T, cpf string, petID int, name string) {
+	t.Helper()
+	_, err := config.MongoDB.Collection(config.AppConfig.PetCollection).InsertOne(context.Background(), bson.M{
+		"cpf": cpf,
+		"pet": bson.M{
+			"cpf": cpf,
+			"pet": []bson.M{{"id_animal": petID, "animal_nome": name, "especie_nome": "gato"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("insert curated pet: %v", err)
+	}
+}
+
+func TestUpdatePet_ChangeReflectsInNextGet(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+
+	petID := registerTestPet(t, router, petChangeOwnerCPF, "Mel")
+	path := "/citizen/" + petChangeOwnerCPF + "/pets/" + strconv.Itoa(petID)
+
+	w := petRequest(t, router, http.MethodPatch, path, `{"animal_nome":"Mel Corrigida","indicador_castrado":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("UpdatePet status = %d, want %d (body %s)", w.Code, http.StatusOK, w.Body.String())
+	}
+	var updated models.Pet
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated pet: %v", err)
+	}
+	if updated.Name != "Mel Corrigida" || updated.ID == nil || *updated.ID != petID {
+		t.Fatalf("UpdatePet response = %+v, want animal_nome Mel Corrigida and id %d", updated, petID)
+	}
+
+	code, pet := getTestPet(t, router, petChangeOwnerCPF, petID)
+	if code != http.StatusOK {
+		t.Fatalf("GetPet after PATCH status = %d, want %d", code, http.StatusOK)
+	}
+	if pet.Name != "Mel Corrigida" {
+		t.Errorf("GetPet after PATCH animal_nome = %q, want %q", pet.Name, "Mel Corrigida")
+	}
+	if pet.NeuteredIndicator == nil || !*pet.NeuteredIndicator {
+		t.Errorf("GetPet after PATCH indicador_castrado = %v, want true", pet.NeuteredIndicator)
+	}
+	if pet.SpeciesName != "cachorro" || pet.BreedName != "SRD" || pet.SexAbbreviation != "F" || pet.MicrochipNumber != "000000000000001" {
+		t.Errorf("PATCH changed fields it did not send: %+v", pet)
+	}
+	if pet.Source != "self_registered" {
+		t.Errorf("GetPet after PATCH source = %q, want self_registered", pet.Source)
+	}
+
+	list := listTestPets(t, router, petChangeOwnerCPF)
+	if list.Pagination.Total != 1 || len(list.Data) != 1 || list.Data[0].Name != "Mel Corrigida" {
+		t.Errorf("GetPets after PATCH = %+v, want the one pet with the new name", list)
+	}
+}
+
+func TestDeletePet_RemovesFromGetListAndStats(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+
+	deletedID := registerTestPet(t, router, petChangeOwnerCPF, "Cadastro Errado")
+	// RegisterPet derives the id from the current second, so a second POST in the same
+	// second collides; the other pet is inserted directly with another id.
+	keptID := deletedID + 1
+	now := time.Now()
+	if _, err := config.MongoDB.Collection(config.AppConfig.PetsSelfRegisteredCollection).InsertOne(context.Background(), models.SelfRegisteredPet{
+		ID: keptID, CPF: petChangeOwnerCPF, Name: "Thor", SexAbbreviation: "M", SpeciesName: "cachorro",
+		BreedName: "SRD", SizeName: "Grande", Source: "self_registered", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("insert second self-registered pet: %v", err)
+	}
+	if got := selfRegisteredPetCount(t, router, petChangeOwnerCPF); got != 2 {
+		t.Fatalf("self_registered_pets_count before DELETE = %d, want 2", got)
+	}
+
+	path := "/citizen/" + petChangeOwnerCPF + "/pets/" + strconv.Itoa(deletedID)
+	w := petRequest(t, router, http.MethodDelete, path, "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("DeletePet status = %d, want %d (body %s)", w.Code, http.StatusNoContent, w.Body.String())
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("DeletePet body = %q, want empty", w.Body.String())
+	}
+
+	if code, _ := getTestPet(t, router, petChangeOwnerCPF, deletedID); code != http.StatusNotFound {
+		t.Errorf("GetPet after DELETE status = %d, want %d", code, http.StatusNotFound)
+	}
+	list := listTestPets(t, router, petChangeOwnerCPF)
+	if list.Pagination.Total != 1 || len(list.Data) != 1 || list.Data[0].ID == nil || *list.Data[0].ID != keptID {
+		t.Errorf("GetPets after DELETE = %+v, want only pet %d", list, keptID)
+	}
+	if got := selfRegisteredPetCount(t, router, petChangeOwnerCPF); got != 1 {
+		t.Errorf("self_registered_pets_count after DELETE = %d, want 1", got)
+	}
+
+	w = petRequest(t, router, http.MethodDelete, path, "")
+	if w.Code != http.StatusNotFound {
+		t.Errorf("repeated DeletePet status = %d, want %d", w.Code, http.StatusNotFound)
+	}
+	w = petRequest(t, router, http.MethodPatch, path, `{"animal_nome":"Volta"}`)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("UpdatePet of a deleted pet status = %d, want %d", w.Code, http.StatusNotFound)
+	}
+	if got := selfRegisteredPetCount(t, router, petChangeOwnerCPF); got != 1 {
+		t.Errorf("self_registered_pets_count after repeated DELETE = %d, want 1", got)
+	}
+}
+
+func TestUpdateDeletePet_PetOfAnotherCPFIsNotFound(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+
+	petID := registerTestPet(t, router, petChangeOwnerCPF, "Luna")
+	otherPath := "/citizen/" + petChangeOtherCPF + "/pets/" + strconv.Itoa(petID)
+
+	if w := petRequest(t, router, http.MethodPatch, otherPath, `{"animal_nome":"Roubada"}`); w.Code != http.StatusNotFound {
+		t.Errorf("UpdatePet with another CPF status = %d, want %d", w.Code, http.StatusNotFound)
+	}
+	if w := petRequest(t, router, http.MethodDelete, otherPath, ""); w.Code != http.StatusNotFound {
+		t.Errorf("DeletePet with another CPF status = %d, want %d", w.Code, http.StatusNotFound)
+	}
+
+	code, pet := getTestPet(t, router, petChangeOwnerCPF, petID)
+	if code != http.StatusOK || pet.Name != "Luna" {
+		t.Errorf("owner's pet after other CPF PATCH/DELETE = %d %+v, want 200 with animal_nome Luna", code, pet)
+	}
+	if got := selfRegisteredPetCount(t, router, petChangeOwnerCPF); got != 1 {
+		t.Errorf("owner self_registered_pets_count = %d, want 1", got)
+	}
+}
+
+func TestUpdateDeletePet_CuratedPetIsNotModified(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+
+	insertCuratedTestPet(t, petChangeOwnerCPF, 7, "Oficial")
+	path := "/citizen/" + petChangeOwnerCPF + "/pets/7"
+
+	if w := petRequest(t, router, http.MethodPatch, path, `{"animal_nome":"Trocado"}`); w.Code != http.StatusConflict {
+		t.Errorf("UpdatePet of a curated pet status = %d, want %d (body %s)", w.Code, http.StatusConflict, w.Body.String())
+	}
+	if w := petRequest(t, router, http.MethodDelete, path, ""); w.Code != http.StatusConflict {
+		t.Errorf("DeletePet of a curated pet status = %d, want %d (body %s)", w.Code, http.StatusConflict, w.Body.String())
+	}
+
+	code, pet := getTestPet(t, router, petChangeOwnerCPF, 7)
+	if code != http.StatusOK || pet.Name != "Oficial" || pet.Source != "curated" {
+		t.Errorf("curated pet after PATCH/DELETE = %d %+v, want 200 with animal_nome Oficial and source curated", code, pet)
+	}
+
+	otherPath := "/citizen/" + petChangeOtherCPF + "/pets/7"
+	if w := petRequest(t, router, http.MethodDelete, otherPath, ""); w.Code != http.StatusNotFound {
+		t.Errorf("DeletePet of another CPF's curated pet status = %d, want %d", w.Code, http.StatusNotFound)
+	}
+}
+
+func TestUpdatePet_InvalidInput(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+
+	petID := registerTestPet(t, router, petChangeOwnerCPF, "Bidu")
+	path := "/citizen/" + petChangeOwnerCPF + "/pets/" + strconv.Itoa(petID)
+	future := time.Now().AddDate(0, 0, 2).UTC().Format(time.RFC3339)
+
+	cases := []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{"invalid CPF", "/citizen/12345/pets/" + strconv.Itoa(petID), `{"animal_nome":"X"}`, http.StatusBadRequest},
+		{"non numeric pet id", "/citizen/" + petChangeOwnerCPF + "/pets/abc", `{"animal_nome":"X"}`, http.StatusBadRequest},
+		{"malformed JSON", path, `{"animal_nome":`, http.StatusBadRequest},
+		{"no field", path, `{}`, http.StatusBadRequest},
+		{"only null fields", path, `{"animal_nome":null}`, http.StatusBadRequest},
+		{"blank animal_nome", path, `{"animal_nome":"   "}`, http.StatusBadRequest},
+		{"blank especie_nome", path, `{"especie_nome":""}`, http.StatusBadRequest},
+		{"invalid sexo_sigla", path, `{"sexo_sigla":"X"}`, http.StatusBadRequest},
+		{"birth date in the future", path, `{"nascimento_data":"` + future + `"}`, http.StatusBadRequest},
+		{"birth date too old", path, `{"nascimento_data":"1900-01-01T00:00:00Z"}`, http.StatusBadRequest},
+		{"wrong type", path, `{"indicador_castrado":"sim"}`, http.StatusBadRequest},
+		{"unknown pet", "/citizen/" + petChangeOwnerCPF + "/pets/123", `{"animal_nome":"X"}`, http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := petRequest(t, router, http.MethodPatch, tc.path, tc.body)
+			if w.Code != tc.want {
+				t.Errorf("UpdatePet status = %d, want %d (body %s)", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+
+	code, pet := getTestPet(t, router, petChangeOwnerCPF, petID)
+	if code != http.StatusOK || pet.Name != "Bidu" || pet.SexAbbreviation != "F" {
+		t.Errorf("pet after rejected PATCHes = %d %+v, want it unchanged", code, pet)
+	}
+}
+
+func TestDeletePet_InvalidInput(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+
+	cases := []struct {
+		name string
+		path string
+		want int
+	}{
+		{"invalid CPF", "/citizen/12345/pets/1", http.StatusBadRequest},
+		{"non numeric pet id", "/citizen/" + petChangeOwnerCPF + "/pets/abc", http.StatusBadRequest},
+		{"unknown pet", "/citizen/" + petChangeOwnerCPF + "/pets/1", http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := petRequest(t, router, http.MethodDelete, tc.path, "")
+			if w.Code != tc.want {
+				t.Errorf("DeletePet status = %d, want %d (body %s)", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestUpdateDeletePet_ServiceUnavailable(t *testing.T) {
+	router, cleanup := setupPetHandlersTest(t)
+	defer cleanup()
+	services.PetServiceInstance = nil
+
+	path := "/citizen/" + petChangeOwnerCPF + "/pets/1"
+	if w := petRequest(t, router, http.MethodPatch, path, `{"animal_nome":"X"}`); w.Code != http.StatusInternalServerError {
+		t.Errorf("UpdatePet without service status = %d, want %d", w.Code, http.StatusInternalServerError)
+	}
+	if w := petRequest(t, router, http.MethodDelete, path, ""); w.Code != http.StatusInternalServerError {
+		t.Errorf("DeletePet without service status = %d, want %d", w.Code, http.StatusInternalServerError)
 	}
 }

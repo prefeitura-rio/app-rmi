@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prefeitura-rio/app-rmi/internal/middleware"
 	"github.com/prefeitura-rio/app-rmi/internal/models"
 )
 
@@ -123,5 +124,107 @@ func TestJWTIssuerHost(t *testing.T) {
 		if got := jwtIssuerHost(in); got != want {
 			t.Errorf("jwtIssuerHost(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+const (
+	petTestOwnCPF   = "12345678901"
+	petTestOtherCPF = "98765432100"
+)
+
+func petTestRouter() *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	stub := func(name string) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"handler": name})
+		}
+	}
+	citizen := router.Group("/v1/citizen", middleware.AuthMiddleware())
+	registerPetRoutes(citizen, petRouteHandlers{
+		List:     stub("list"),
+		Register: stub("register"),
+		Get:      stub("get"),
+		Stats:    stub("stats"),
+		Update:   stub("update"),
+		Delete:   stub("delete"),
+	})
+	return router
+}
+
+func petRoutesFor(cpf string) []struct {
+	method  string
+	path    string
+	body    string
+	handler string
+} {
+	return []struct {
+		method  string
+		path    string
+		body    string
+		handler string
+	}{
+		{http.MethodGet, "/v1/citizen/" + cpf + "/pets", "", "list"},
+		{http.MethodPost, "/v1/citizen/" + cpf + "/pets", `{}`, "register"},
+		{http.MethodGet, "/v1/citizen/" + cpf + "/pets/42", "", "get"},
+		{http.MethodGet, "/v1/citizen/" + cpf + "/pets/stats", "", "stats"},
+		{http.MethodPatch, "/v1/citizen/" + cpf + "/pets/42", `{"animal_nome":"Novo"}`, "update"},
+		{http.MethodDelete, "/v1/citizen/" + cpf + "/pets/42", "", "delete"},
+	}
+}
+
+func TestPetRoutes_RequireOwnCPF(t *testing.T) {
+	router := petTestRouter()
+	token := testBearerToken(t)
+
+	for _, route := range petRoutesFor(petTestOwnCPF) {
+		t.Run("own CPF "+route.method+" "+route.path, func(t *testing.T) {
+			req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d (body %s)", w.Code, http.StatusOK, w.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			if body["handler"] != route.handler {
+				t.Fatalf("handler = %q, want %q", body["handler"], route.handler)
+			}
+		})
+	}
+
+	for _, route := range petRoutesFor(petTestOtherCPF) {
+		t.Run("third party CPF "+route.method+" "+route.path, func(t *testing.T) {
+			req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d (body %s)", w.Code, http.StatusForbidden, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), route.handler) {
+				t.Fatalf("handler %s ran for a third party CPF", route.handler)
+			}
+		})
+	}
+
+	for _, route := range petRoutesFor(petTestOwnCPF) {
+		t.Run("no token "+route.method+" "+route.path, func(t *testing.T) {
+			req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want %d (body %s)", w.Code, http.StatusUnauthorized, w.Body.String())
+			}
+		})
 	}
 }

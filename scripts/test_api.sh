@@ -1883,6 +1883,60 @@ else
 fi
 
 # ==========================================
+# Pets (self-registered: create, update, delete)
+# ==========================================
+echo "=================================================="
+echo -e "${BLUE}🐾 Testing Pets endpoints...${NC}"
+echo "=================================================="
+
+pet_create_data='{"animal_nome":"Pet API Test","sexo_sigla":"F","nascimento_data":"2022-01-15T00:00:00Z","indicador_castrado":false,"especie_nome":"cachorro","raca_nome":"SRD","porte_nome":"Médio"}'
+echo -e "${BLUE}Testing: Register Pet${NC}"
+pet_create_response=$(curl -s -w "\n%{http_code}" -X POST "$API_BASE_URL/citizen/$CPF/pets" \
+    -H "Authorization: Bearer $BEARER_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "$pet_create_data" 2>/dev/null)
+pet_create_status=$(echo "$pet_create_response" | tail -n1)
+pet_create_body=$(echo "$pet_create_response" | sed '$d')
+PET_ID=""
+if [[ "$pet_create_status" == "201" ]]; then
+    print_result "Register Pet" "PASS" "$pet_create_body"
+    if command -v jq >/dev/null 2>&1; then
+        PET_ID=$(echo "$pet_create_body" | jq -r '.id_animal // empty')
+    fi
+else
+    print_result "Register Pet" "FAIL" "Status: $pet_create_status, Response: $pet_create_body"
+fi
+
+if [[ -n "$PET_ID" && "$PET_ID" != "null" ]]; then
+    make_request "PATCH" "/citizen/$CPF/pets/$PET_ID" '{}' "Update Pet Invalid Empty Body"
+    make_request "PATCH" "/citizen/$CPF/pets/$PET_ID" '{"animal_nome":"Pet API Test Updated"}' "Update Pet"
+    pet_get_response=$(curl -s -w "\n%{http_code}" -X GET "$API_BASE_URL/citizen/$CPF/pets/$PET_ID" \
+        -H "Authorization: Bearer $BEARER_TOKEN" 2>/dev/null)
+    pet_get_status=$(echo "$pet_get_response" | tail -n1)
+    pet_get_body=$(echo "$pet_get_response" | sed '$d')
+    if [[ "$pet_get_status" == "200" ]] && echo "$pet_get_body" | jq -e '.animal_nome == "Pet API Test Updated"' >/dev/null 2>&1; then
+        print_result "Get Pet After Update" "PASS" "$pet_get_body"
+    else
+        print_result "Get Pet After Update" "FAIL" "Status: $pet_get_status, Response: $pet_get_body"
+    fi
+
+    pet_delete_status=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$API_BASE_URL/citizen/$CPF/pets/$PET_ID" \
+        -H "Authorization: Bearer $BEARER_TOKEN" 2>/dev/null)
+    if [[ "$pet_delete_status" == "204" ]]; then
+        print_result "Delete Pet" "PASS" "HTTP 204"
+    else
+        print_result "Delete Pet" "FAIL" "Status: $pet_delete_status"
+    fi
+    pet_after_delete_status=$(curl -s -o /dev/null -w "%{http_code}" -X GET "$API_BASE_URL/citizen/$CPF/pets/$PET_ID" \
+        -H "Authorization: Bearer $BEARER_TOKEN" 2>/dev/null)
+    if [[ "$pet_after_delete_status" == "404" ]]; then
+        print_result "Get Pet After Delete" "PASS" "HTTP 404"
+    else
+        print_result "Get Pet After Delete" "FAIL" "Status: $pet_after_delete_status"
+    fi
+fi
+
+# ==========================================
 # Mobilidade (vehicles / catalog)
 # ==========================================
 echo "=================================================="

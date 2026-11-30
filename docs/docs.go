@@ -4274,6 +4274,172 @@ const docTemplate = `{
                         }
                     }
                 }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Remove um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets): ele sai da listagem e de self_registered_pets_count em /pets/stats. Pets do registro oficial (source curated) não podem ser removidos pela API (409).",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "citizen"
+                ],
+                "summary": "Excluir pet autodeclarado",
+                "parameters": [
+                    {
+                        "maxLength": 11,
+                        "minLength": 11,
+                        "type": "string",
+                        "description": "CPF do cidadão (11 dígitos)",
+                        "name": "cpf",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "ID do pet",
+                        "name": "pet_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "Pet excluído"
+                    },
+                    "400": {
+                        "description": "Formato de CPF inválido ou ID do pet inválido",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Token de autenticação não fornecido ou inválido",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Acesso negado - permissões insuficientes",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Pet não encontrado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Pet do registro oficial não pode ser removido",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Erro interno do servidor",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Atualiza campos de um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets). Campo omitido não muda; os campos obrigatórios no cadastro não podem ficar vazios. Pets do registro oficial (source curated) não podem ser alterados pela API (409).",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "citizen"
+                ],
+                "summary": "Atualizar pet autodeclarado",
+                "parameters": [
+                    {
+                        "maxLength": 11,
+                        "minLength": 11,
+                        "type": "string",
+                        "description": "CPF do cidadão (11 dígitos)",
+                        "name": "cpf",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "ID do pet",
+                        "name": "pet_id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Campos a atualizar",
+                        "name": "pet",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/models.PetUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Pet atualizado com sucesso",
+                        "schema": {
+                            "$ref": "#/definitions/models.Pet"
+                        }
+                    },
+                    "400": {
+                        "description": "CPF, ID do pet ou dados inválidos",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Token de autenticação não fornecido ou inválido",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Acesso negado - permissões insuficientes",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Pet não encontrado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Pet do registro oficial não pode ser alterado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Erro interno do servidor",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
             }
         },
         "/citizen/{cpf}/phone": {
@@ -10591,6 +10757,48 @@ const docTemplate = `{
                         {
                             "$ref": "#/definitions/models.Statistics"
                         }
+                    ]
+                }
+            }
+        },
+        "models.PetUpdateRequest": {
+            "type": "object",
+            "properties": {
+                "animal_nome": {
+                    "type": "string"
+                },
+                "especie_nome": {
+                    "type": "string"
+                },
+                "foto_url": {
+                    "type": "string"
+                },
+                "indicador_castrado": {
+                    "type": "boolean"
+                },
+                "microchip_numero": {
+                    "type": "string"
+                },
+                "nascimento_data": {
+                    "type": "string"
+                },
+                "pedigree_indicador": {
+                    "type": "boolean"
+                },
+                "pedigree_origem_nome": {
+                    "type": "string"
+                },
+                "porte_nome": {
+                    "type": "string"
+                },
+                "raca_nome": {
+                    "type": "string"
+                },
+                "sexo_sigla": {
+                    "type": "string",
+                    "enum": [
+                        "M",
+                        "F"
                     ]
                 }
             }

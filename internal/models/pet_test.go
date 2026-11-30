@@ -1,6 +1,7 @@
 package models
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -585,4 +586,77 @@ func TestPetRegistrationRequest_ValidateBirthDate_OtherTimezone(t *testing.T) {
 	future := time.Date(2026, 11, 9, 13, 0, 0, 0, rio) // 16:00 UTC
 	req = PetRegistrationRequest{BirthDate: &future}
 	assert.ErrorIs(t, req.ValidateBirthDate(now), ErrPetBirthDateInFuture)
+}
+
+func TestPetUpdateRequest_Validate(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	str := func(v string) *string { return &v }
+	date := func(v time.Time) *time.Time { return &v }
+	yes := true
+
+	cases := []struct {
+		name    string
+		req     PetUpdateRequest
+		wantErr error
+		wantAny bool
+	}{
+		{"one field", PetUpdateRequest{Name: str("Mel")}, nil, false},
+		{"optional field cleared", PetUpdateRequest{MicrochipNumber: str("")}, nil, false},
+		{"bool field", PetUpdateRequest{NeuteredIndicator: &yes}, nil, false},
+		{"birth date in range", PetUpdateRequest{BirthDate: date(now.AddDate(-5, 0, 0))}, nil, false},
+		{"no field", PetUpdateRequest{}, ErrPetUpdateEmpty, false},
+		{"blank name", PetUpdateRequest{Name: str("  ")}, nil, true},
+		{"blank sex", PetUpdateRequest{SexAbbreviation: str("")}, nil, true},
+		{"blank species", PetUpdateRequest{SpeciesName: str("")}, nil, true},
+		{"blank breed", PetUpdateRequest{BreedName: str("\t")}, nil, true},
+		{"blank size", PetUpdateRequest{SizeName: str("")}, nil, true},
+		{"birth date in the future", PetUpdateRequest{BirthDate: date(now.Add(time.Hour))}, ErrPetBirthDateInFuture, false},
+		{"birth date too old", PetUpdateRequest{BirthDate: date(now.AddDate(-PetMaxAgeYears-1, 0, 0))}, ErrPetBirthDateTooOld, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.req.Validate(now)
+			switch {
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Validate() = %v, want %v", err, tc.wantErr)
+				}
+			case tc.wantAny:
+				if err == nil {
+					t.Fatal("Validate() = nil, want an error")
+				}
+			default:
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPetUpdateRequest_SetFields(t *testing.T) {
+	name := "Mel"
+	microchip := ""
+	neutered := false
+	birth := time.Date(2022, 1, 2, 0, 0, 0, 0, time.UTC)
+	req := PetUpdateRequest{Name: &name, MicrochipNumber: &microchip, NeuteredIndicator: &neutered, BirthDate: &birth}
+
+	got := req.SetFields()
+	want := map[string]interface{}{
+		"animal_nome":        "Mel",
+		"microchip_numero":   "",
+		"indicador_castrado": false,
+		"nascimento_data":    birth,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("SetFields() = %v, want %v", got, want)
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Errorf("SetFields()[%q] = %v, want %v", key, got[key], value)
+		}
+	}
+	if len((&PetUpdateRequest{}).SetFields()) != 0 {
+		t.Error("SetFields() of an empty request is not empty")
+	}
 }
