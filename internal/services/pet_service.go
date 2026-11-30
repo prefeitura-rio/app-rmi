@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.uber.org/zap"
 
@@ -246,14 +245,9 @@ func (s *PetService) RegisterPet(ctx context.Context, cpf string, req *models.Pe
 
 	collection := s.database.Collection(config.AppConfig.PetsSelfRegisteredCollection)
 
-	// Generate unique ID using timestamp + random ObjectID bytes
-	objectID := primitive.NewObjectID()
-	petID := int(time.Now().Unix() + int64(objectID.Timestamp().Unix()))
-
-	// Create self-registered pet document
+	// Create self-registered pet document; its _id is drawn by insertWithNewPetID
 	now := time.Now()
 	selfPet := models.SelfRegisteredPet{
-		ID:                 petID,
 		CPF:                cpf,
 		Name:               req.Name,
 		MicrochipNumber:    req.MicrochipNumber,
@@ -271,8 +265,12 @@ func (s *PetService) RegisterPet(ctx context.Context, cpf string, req *models.Pe
 		UpdatedAt:          now,
 	}
 
-	// Insert the pet document
-	_, err := collection.InsertOne(ctx, selfPet)
+	// Insert the pet document with a random id, drawing another if it is taken
+	petID, err := insertWithNewPetID(ctx, newSelfRegisteredPetID, func(ctx context.Context, id int) error {
+		selfPet.ID = id
+		_, insertErr := collection.InsertOne(ctx, selfPet)
+		return insertErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to register pet: %w", err)
 	}
