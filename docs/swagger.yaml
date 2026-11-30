@@ -1772,6 +1772,34 @@ definitions:
         - $ref: '#/definitions/models.Statistics'
         description: Curated pets statistics from governo
     type: object
+  models.PetUpdateRequest:
+    properties:
+      animal_nome:
+        type: string
+      especie_nome:
+        type: string
+      foto_url:
+        type: string
+      indicador_castrado:
+        type: boolean
+      microchip_numero:
+        type: string
+      nascimento_data:
+        type: string
+      pedigree_indicador:
+        type: boolean
+      pedigree_origem_nome:
+        type: string
+      porte_nome:
+        type: string
+      raca_nome:
+        type: string
+      sexo_sigla:
+        enum:
+        - M
+        - F
+        type: string
+    type: object
   models.PhoneCitizenResponse:
     properties:
       cpf:
@@ -5283,6 +5311,59 @@ paths:
       tags:
       - citizen
   /citizen/{cpf}/pets/{pet_id}:
+    delete:
+      consumes:
+      - application/json
+      description: 'Remove um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets):
+        ele sai da listagem e de self_registered_pets_count em /pets/stats. Pets do
+        registro oficial (source curated) não podem ser removidos pela API (409).'
+      parameters:
+      - description: CPF do cidadão (11 dígitos)
+        in: path
+        maxLength: 11
+        minLength: 11
+        name: cpf
+        required: true
+        type: string
+      - description: ID do pet
+        in: path
+        name: pet_id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: Pet excluído
+        "400":
+          description: Formato de CPF inválido ou ID do pet inválido
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "401":
+          description: Token de autenticação não fornecido ou inválido
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "403":
+          description: Acesso negado - permissões insuficientes
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "404":
+          description: Pet não encontrado
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "409":
+          description: Pet do registro oficial não pode ser removido
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Erro interno do servidor
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Excluir pet autodeclarado
+      tags:
+      - citizen
     get:
       consumes:
       - application/json
@@ -5335,6 +5416,68 @@ paths:
       security:
       - BearerAuth: []
       summary: Obter pet específico por ID
+      tags:
+      - citizen
+    patch:
+      consumes:
+      - application/json
+      description: Atualiza campos de um pet cadastrado pelo próprio cidadão (POST
+        /citizen/{cpf}/pets). Campo omitido não muda; os campos obrigatórios no cadastro
+        não podem ficar vazios. Pets do registro oficial (source curated) não podem
+        ser alterados pela API (409).
+      parameters:
+      - description: CPF do cidadão (11 dígitos)
+        in: path
+        maxLength: 11
+        minLength: 11
+        name: cpf
+        required: true
+        type: string
+      - description: ID do pet
+        in: path
+        name: pet_id
+        required: true
+        type: integer
+      - description: Campos a atualizar
+        in: body
+        name: pet
+        required: true
+        schema:
+          $ref: '#/definitions/models.PetUpdateRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Pet atualizado com sucesso
+          schema:
+            $ref: '#/definitions/models.Pet'
+        "400":
+          description: CPF, ID do pet ou dados inválidos
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "401":
+          description: Token de autenticação não fornecido ou inválido
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "403":
+          description: Acesso negado - permissões insuficientes
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "404":
+          description: Pet não encontrado
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "409":
+          description: Pet do registro oficial não pode ser alterado
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+        "500":
+          description: Erro interno do servidor
+          schema:
+            $ref: '#/definitions/handlers.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Atualizar pet autodeclarado
       tags:
       - citizen
   /citizen/{cpf}/pets/stats:

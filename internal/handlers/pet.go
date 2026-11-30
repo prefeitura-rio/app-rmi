@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -427,4 +428,144 @@ func RegisterPet(c *gin.Context) {
 		zap.String("pet_name", pet.Name),
 		zap.Duration("total_duration", totalDuration),
 		zap.String("status", "success"))
+}
+
+// UpdatePet godoc
+// @Summary Atualizar pet autodeclarado
+// @Description Atualiza campos de um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets). Campo omitido não muda; os campos obrigatórios no cadastro não podem ficar vazios. Pets do registro oficial (source curated) não podem ser alterados pela API (409).
+// @Tags citizen
+// @Accept json
+// @Produce json
+// @Param cpf path string true "CPF do cidadão (11 dígitos)" minLength(11) maxLength(11)
+// @Param pet_id path int true "ID do pet"
+// @Param pet body models.PetUpdateRequest true "Campos a atualizar"
+// @Security BearerAuth
+// @Success 200 {object} models.Pet "Pet atualizado com sucesso"
+// @Failure 400 {object} ErrorResponse "CPF, ID do pet ou dados inválidos"
+// @Failure 401 {object} ErrorResponse "Token de autenticação não fornecido ou inválido"
+// @Failure 403 {object} ErrorResponse "Acesso negado - permissões insuficientes"
+// @Failure 404 {object} ErrorResponse "Pet não encontrado"
+// @Failure 409 {object} ErrorResponse "Pet do registro oficial não pode ser alterado"
+// @Failure 500 {object} ErrorResponse "Erro interno do servidor"
+// @Router /citizen/{cpf}/pets/{pet_id} [patch]
+func UpdatePet(c *gin.Context) {
+	ctx, span := otel.Tracer("").Start(c.Request.Context(), "UpdatePet")
+	defer span.End()
+
+	cpf := c.Param("cpf")
+	span.SetAttributes(
+		observability.CPFAttr(cpf),
+		attribute.String("operation", "update_pet"),
+		attribute.String("service", "pet"),
+	)
+
+	petID, ok := parsePetPathParams(c, cpf)
+	if !ok {
+		return
+	}
+
+	var req models.PetUpdateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: fmt.Sprintf("Invalid request: %s", err.Error())})
+		return
+	}
+	if err := req.Validate(time.Now()); err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	if services.PetServiceInstance == nil {
+		observability.Logger().Error("pet service not initialized")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "Pet service unavailable"})
+		return
+	}
+
+	pet, err := services.PetServiceInstance.UpdatePet(ctx, cpf, petID, &req)
+	if err != nil {
+		utils.RecordErrorInSpan(span, err, map[string]interface{}{"operation": "update_pet", "pet_id": petID})
+		writePetChangeError(c, cpf, petID, err, "Failed to update pet")
+		return
+	}
+
+	observability.DatabaseOperations.WithLabelValues("update", "success").Inc()
+	c.JSON(http.StatusOK, pet)
+}
+
+// DeletePet godoc
+// @Summary Excluir pet autodeclarado
+// @Description Remove um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets): ele sai da listagem e de self_registered_pets_count em /pets/stats. Pets do registro oficial (source curated) não podem ser removidos pela API (409).
+// @Tags citizen
+// @Accept json
+// @Produce json
+// @Param cpf path string true "CPF do cidadão (11 dígitos)" minLength(11) maxLength(11)
+// @Param pet_id path int true "ID do pet"
+// @Security BearerAuth
+// @Success 204 "Pet excluído"
+// @Failure 400 {object} ErrorResponse "Formato de CPF inválido ou ID do pet inválido"
+// @Failure 401 {object} ErrorResponse "Token de autenticação não fornecido ou inválido"
+// @Failure 403 {object} ErrorResponse "Acesso negado - permissões insuficientes"
+// @Failure 404 {object} ErrorResponse "Pet não encontrado"
+// @Failure 409 {object} ErrorResponse "Pet do registro oficial não pode ser removido"
+// @Failure 500 {object} ErrorResponse "Erro interno do servidor"
+// @Router /citizen/{cpf}/pets/{pet_id} [delete]
+func DeletePet(c *gin.Context) {
+	ctx, span := otel.Tracer("").Start(c.Request.Context(), "DeletePet")
+	defer span.End()
+
+	cpf := c.Param("cpf")
+	span.SetAttributes(
+		observability.CPFAttr(cpf),
+		attribute.String("operation", "delete_pet"),
+		attribute.String("service", "pet"),
+	)
+
+	petID, ok := parsePetPathParams(c, cpf)
+	if !ok {
+		return
+	}
+
+	if services.PetServiceInstance == nil {
+		observability.Logger().Error("pet service not initialized")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "Pet service unavailable"})
+		return
+	}
+
+	if err := services.PetServiceInstance.DeletePet(ctx, cpf, petID); err != nil {
+		utils.RecordErrorInSpan(span, err, map[string]interface{}{"operation": "delete_pet", "pet_id": petID})
+		writePetChangeError(c, cpf, petID, err, "Failed to delete pet")
+		return
+	}
+
+	observability.DatabaseOperations.WithLabelValues("delete", "success").Inc()
+	c.Status(http.StatusNoContent)
+}
+
+func parsePetPathParams(c *gin.Context, cpf string) (int, bool) {
+	if !utils.ValidateCPF(cpf) {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "Invalid CPF format"})
+		return 0, false
+	}
+	petID, err := strconv.Atoi(c.Param("pet_id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "Invalid pet ID format"})
+		return 0, false
+	}
+	return petID, true
+}
+
+func writePetChangeError(c *gin.Context, cpf string, petID int, err error, internalMessage string) {
+	switch {
+	case errors.Is(err, services.ErrPetNotFound):
+		c.JSON(http.StatusNotFound, ErrorResponse{Error: "Pet not found"})
+	case errors.Is(err, services.ErrPetNotEditable):
+		c.JSON(http.StatusConflict, ErrorResponse{Error: "Pet from the official registry cannot be modified"})
+	case errors.Is(err, models.ErrPetUpdateEmpty):
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+	default:
+		observability.Logger().Error(internalMessage,
+			observability.CPFField(cpf),
+			zap.Int("pet_id", petID),
+			zap.Error(err))
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: internalMessage})
+	}
 }

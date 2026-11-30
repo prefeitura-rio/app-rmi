@@ -2,6 +2,8 @@ package models
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -13,6 +15,8 @@ var (
 	ErrPetBirthDateInFuture = errors.New("data de nascimento do pet não pode ser no futuro")
 	// ErrPetBirthDateTooOld is returned when nascimento_data is more than PetMaxAgeYears ago.
 	ErrPetBirthDateTooOld = errors.New("data de nascimento do pet inválida")
+	// ErrPetUpdateEmpty is returned when a pet update request changes no field.
+	ErrPetUpdateEmpty = errors.New("nenhum campo para atualizar")
 )
 
 // Pet represents a single pet record
@@ -181,16 +185,90 @@ type PetRegistrationRequest struct {
 // ValidateBirthDate checks that nascimento_data is neither after now nor more
 // than PetMaxAgeYears before it, as ParseBirthDate does for the citizen.
 func (r *PetRegistrationRequest) ValidateBirthDate(now time.Time) error {
-	if r.BirthDate == nil {
+	return validatePetBirthDate(r.BirthDate, now)
+}
+
+func validatePetBirthDate(birthDate *time.Time, now time.Time) error {
+	if birthDate == nil {
 		return nil
 	}
-	if r.BirthDate.After(now) {
+	if birthDate.After(now) {
 		return ErrPetBirthDateInFuture
 	}
-	if r.BirthDate.Before(now.AddDate(-PetMaxAgeYears, 0, 0)) {
+	if birthDate.Before(now.AddDate(-PetMaxAgeYears, 0, 0)) {
 		return ErrPetBirthDateTooOld
 	}
 	return nil
+}
+
+// PetUpdateRequest is a partial update of a self-registered pet: an omitted (or null)
+// field keeps its value. The fields required on registration cannot be set to blank.
+type PetUpdateRequest struct {
+	Name               *string    `json:"animal_nome,omitempty"`
+	MicrochipNumber    *string    `json:"microchip_numero,omitempty"`
+	SexAbbreviation    *string    `json:"sexo_sigla,omitempty" binding:"omitempty,oneof=M F"`
+	BirthDate          *time.Time `json:"nascimento_data,omitempty"`
+	NeuteredIndicator  *bool      `json:"indicador_castrado,omitempty"`
+	SpeciesName        *string    `json:"especie_nome,omitempty"`
+	PedigreeIndicator  *bool      `json:"pedigree_indicador,omitempty"`
+	PedigreeOriginName *string    `json:"pedigree_origem_nome,omitempty"`
+	BreedName          *string    `json:"raca_nome,omitempty"`
+	SizeName           *string    `json:"porte_nome,omitempty"`
+	PhotoURL           *string    `json:"foto_url,omitempty"`
+}
+
+// Validate checks that the request changes at least one field, that no field required
+// on registration is blank and that nascimento_data is in the range accepted on registration.
+func (r *PetUpdateRequest) Validate(now time.Time) error {
+	if len(r.SetFields()) == 0 {
+		return ErrPetUpdateEmpty
+	}
+	required := []struct {
+		field string
+		value *string
+	}{
+		{"animal_nome", r.Name},
+		{"sexo_sigla", r.SexAbbreviation},
+		{"especie_nome", r.SpeciesName},
+		{"raca_nome", r.BreedName},
+		{"porte_nome", r.SizeName},
+	}
+	for _, f := range required {
+		if f.value != nil && strings.TrimSpace(*f.value) == "" {
+			return fmt.Errorf("%s não pode ser vazio", f.field)
+		}
+	}
+	return validatePetBirthDate(r.BirthDate, now)
+}
+
+// SetFields returns the BSON fields of the self-registered pet document that the
+// request changes, with their new values.
+func (r *PetUpdateRequest) SetFields() map[string]interface{} {
+	set := make(map[string]interface{})
+	putString := func(key string, value *string) {
+		if value != nil {
+			set[key] = *value
+		}
+	}
+	putBool := func(key string, value *bool) {
+		if value != nil {
+			set[key] = *value
+		}
+	}
+	putString("animal_nome", r.Name)
+	putString("microchip_numero", r.MicrochipNumber)
+	putString("sexo_sigla", r.SexAbbreviation)
+	if r.BirthDate != nil {
+		set["nascimento_data"] = *r.BirthDate
+	}
+	putBool("indicador_castrado", r.NeuteredIndicator)
+	putString("especie_nome", r.SpeciesName)
+	putBool("pedigree_indicador", r.PedigreeIndicator)
+	putString("pedigree_origem_nome", r.PedigreeOriginName)
+	putString("raca_nome", r.BreedName)
+	putString("porte_nome", r.SizeName)
+	putString("foto_url", r.PhotoURL)
+	return set
 }
 
 // SelfRegisteredPet represents a pet document in the self-registered collection
