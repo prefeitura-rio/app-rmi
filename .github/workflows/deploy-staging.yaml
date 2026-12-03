@@ -222,6 +222,7 @@ jobs:
           TEST_KEYCLOAK_URL: ${{ secrets.TEST_KEYCLOAK_URL }}
           TEST_KEYCLOAK_REALM: ${{ secrets.TEST_KEYCLOAK_REALM }}
           TEST_KEYCLOAK_CLIENT_ID: ${{ secrets.TEST_KEYCLOAK_CLIENT_ID }}
+          TEST_KEYCLOAK_CLIENT_SECRET: ${{ secrets.TEST_KEYCLOAK_CLIENT_SECRET }}
           TEST_USERNAME: ${{ secrets.TEST_USERNAME }}
           TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
           TEST_CPF: ${{ secrets.TEST_CPF }}

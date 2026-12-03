@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -126,17 +127,31 @@ func getAuthToken(t *testing.T) string {
 	keycloakURL := os.Getenv("TEST_KEYCLOAK_URL")
 	realm := os.Getenv("TEST_KEYCLOAK_REALM")
 	clientID := os.Getenv("TEST_KEYCLOAK_CLIENT_ID")
+	clientSecret := os.Getenv("TEST_KEYCLOAK_CLIENT_SECRET")
 	username := os.Getenv("TEST_USERNAME")
 	password := os.Getenv("TEST_PASSWORD")
 
-	if keycloakURL == "" || realm == "" || clientID == "" || username == "" || password == "" {
+	// Identidade Carioca v2 has no password grant: a service account
+	// (client_credentials) is used whenever a client secret is configured.
+	useClientCredentials := clientSecret != ""
+	if keycloakURL == "" || realm == "" || clientID == "" ||
+		(!useClientCredentials && (username == "" || password == "")) {
 		t.Skip("Keycloak credentials not configured")
 	}
 
 	tokenURL := fmt.Sprintf("%s/realms/%s/protocol/openid-connect/token", keycloakURL, realm)
 
-	payload := fmt.Sprintf("grant_type=password&client_id=%s&username=%s&password=%s",
-		clientID, username, password)
+	form := url.Values{}
+	form.Set("client_id", clientID)
+	if useClientCredentials {
+		form.Set("grant_type", "client_credentials")
+		form.Set("client_secret", clientSecret)
+	} else {
+		form.Set("grant_type", "password")
+		form.Set("username", username)
+		form.Set("password", password)
+	}
+	payload := form.Encode()
 
 	req, err := http.NewRequest("POST", tokenURL, bytes.NewBufferString(payload))
 	if err != nil {
