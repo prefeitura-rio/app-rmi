@@ -38,9 +38,10 @@ Option 2: Keycloak authentication (recommended)
 - `TEST_KEYCLOAK_URL`: Keycloak server URL
 - `TEST_KEYCLOAK_REALM`: Keycloak realm name
 - `TEST_KEYCLOAK_CLIENT_ID`: Client ID for authentication
-- `TEST_USERNAME`: Test user username
-- `TEST_PASSWORD`: Test user password
-- `TEST_CPF`: CPF associated with the test user
+- `TEST_KEYCLOAK_CLIENT_SECRET`: client secret of a service account (`client_credentials`). Required on Identidade Carioca v2 (staging client `rmi-tests`, which has `rmi-admin`); when set, `TEST_USERNAME`/`TEST_PASSWORD` are ignored
+- `TEST_USERNAME`: Test user username (password grant, legacy v1 only)
+- `TEST_PASSWORD`: Test user password (password grant, legacy v1 only)
+- `TEST_CPF`: CPF used by the tests (any CPF works with an admin service account)
 
 ## Running Tests
 
