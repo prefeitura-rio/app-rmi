@@ -7582,14 +7582,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "Bearer <JWT> opcional: libera logradouro e descrição para o titular",
-            "name": "Authorization",
-            "in": "header",
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "responses": {
@@ -7633,7 +7625,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ]
       }
     },
     "/memory/{phone_number}": {
