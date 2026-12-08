@@ -157,6 +157,13 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify regenerated OpenAPI v3 security
+        run: |
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/openapi-tools" swagger2openapi@7.0.8
+          "$RUNNER_TEMP/openapi-tools/node_modules/.bin/swagger2openapi" docs/swagger.json -o "$RUNNER_TEMP/openapi-v3.converted.json"
+          jq -e -f scripts/openapi-v3.jq "$RUNNER_TEMP/openapi-v3.converted.json" > "$RUNNER_TEMP/openapi-v3.json"
+          RMI_TEST_OPENAPI_V3="$RUNNER_TEMP/openapi-v3.json" go test ./docs -run '^TestOpenAPIV3Security$' -count=1
+
       - name: Run unit tests
         env:
           # MongoDB configuration
