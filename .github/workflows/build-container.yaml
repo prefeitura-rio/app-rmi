@@ -72,20 +72,8 @@ jobs:
       - name: Post-process OpenAPI v3 JSON
         if: steps.check-k8s-only.outputs.k8s_only != 'true'
         run: |
-          jq '.servers = [
-              {"url": "https://services.pref.rio/rmi/v1", "description": "Production"},
-              {"url": "https://services.staging.app.dados.rio/rmi/v1", "description": "Staging"}
-            ] |
-              .components.securitySchemes = {
-                "bearerAuth": {
-                  "type": "http",
-                  "scheme": "bearer",
-                  "bearerFormat": "JWT"
-                }
-              } |
-              .paths |= with_entries(.value |= with_entries(.value.security = [{"bearerAuth": []}]))' \
-          docs/openapi-v3.json > docs/openapi-v3.json.tmp && \
-          mv docs/openapi-v3.json.tmp docs/openapi-v3.json
+          jq -e -f scripts/openapi-v3.jq docs/openapi-v3.json > docs/openapi-v3.json.tmp &&
+            mv docs/openapi-v3.json.tmp docs/openapi-v3.json
 
       - name: Configure Git
         if: steps.check-k8s-only.outputs.k8s_only != 'true'

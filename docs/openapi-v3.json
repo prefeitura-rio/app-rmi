@@ -2620,12 +2620,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       },
       "post": {
         "security": [
@@ -2834,12 +2829,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/citizen/education/options": {
@@ -2873,12 +2863,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/citizen/ethnicity/options": {
@@ -2912,12 +2897,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/citizen/family-income/options": {
@@ -2951,12 +2931,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/citizen/gender/options": {
@@ -2990,12 +2965,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/citizen/{cpf}": {
@@ -5510,6 +5480,222 @@
             }
           }
         }
+      },
+      "delete": {
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Remove um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets): ele sai da listagem e de self_registered_pets_count em /pets/stats. Pets do registro oficial (source curated) não podem ser removidos pela API (409).",
+        "tags": [
+          "citizen"
+        ],
+        "summary": "Excluir pet autodeclarado",
+        "parameters": [
+          {
+            "description": "CPF do cidadão (11 dígitos)",
+            "name": "cpf",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11
+            }
+          },
+          {
+            "description": "ID do pet",
+            "name": "pet_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Pet excluído"
+          },
+          "400": {
+            "description": "Formato de CPF inválido ou ID do pet inválido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token de autenticação não fornecido ou inválido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Acesso negado - permissões insuficientes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pet não encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Pet do registro oficial não pode ser removido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erro interno do servidor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "Atualiza campos de um pet cadastrado pelo próprio cidadão (POST /citizen/{cpf}/pets). Campo omitido não muda; os campos obrigatórios no cadastro não podem ficar vazios. Pets do registro oficial (source curated) não podem ser alterados pela API (409).",
+        "tags": [
+          "citizen"
+        ],
+        "summary": "Atualizar pet autodeclarado",
+        "parameters": [
+          {
+            "description": "CPF do cidadão (11 dígitos)",
+            "name": "cpf",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 11,
+              "maxLength": 11
+            }
+          },
+          {
+            "description": "ID do pet",
+            "name": "pet_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/models.PetUpdateRequest"
+              }
+            }
+          },
+          "description": "Campos a atualizar",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pet atualizado com sucesso",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/models.Pet"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "CPF, ID do pet ou dados inválidos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Token de autenticação não fornecido ou inválido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Acesso negado - permissões insuficientes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pet não encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Pet do registro oficial não pode ser alterado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erro interno do servidor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/handlers.ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/citizen/{cpf}/phone": {
@@ -6947,12 +7133,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/config/channels": {
@@ -6976,12 +7157,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/config/opt-out-reasons": {
@@ -7005,12 +7181,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/cpf-secretaria/{cpf}": {
@@ -7200,12 +7371,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/departments/{cd_ua}": {
@@ -7267,12 +7433,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/health": {
@@ -7303,12 +7464,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/legal-entity/{cnpj}": {
@@ -7477,12 +7633,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/memory/{phone_number}": {
@@ -8018,12 +8169,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/mobilidade/vehicle-brands": {
@@ -8213,12 +8359,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
+        }
       }
     },
     "/phone/{phone_number}/beta-status": {
@@ -13022,6 +13163,48 @@
               {
                 "$ref": "#/components/schemas/models.Statistics"
               }
+            ]
+          }
+        }
+      },
+      "models.PetUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "animal_nome": {
+            "type": "string"
+          },
+          "especie_nome": {
+            "type": "string"
+          },
+          "foto_url": {
+            "type": "string"
+          },
+          "indicador_castrado": {
+            "type": "boolean"
+          },
+          "microchip_numero": {
+            "type": "string"
+          },
+          "nascimento_data": {
+            "type": "string"
+          },
+          "pedigree_indicador": {
+            "type": "boolean"
+          },
+          "pedigree_origem_nome": {
+            "type": "string"
+          },
+          "porte_nome": {
+            "type": "string"
+          },
+          "raca_nome": {
+            "type": "string"
+          },
+          "sexo_sigla": {
+            "type": "string",
+            "enum": [
+              "M",
+              "F"
             ]
           }
         }
