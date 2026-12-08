@@ -75,6 +75,10 @@ jobs:
           jq -e -f scripts/openapi-v3.jq docs/openapi-v3.json > docs/openapi-v3.json.tmp &&
             mv docs/openapi-v3.json.tmp docs/openapi-v3.json
 
+      - name: Test OpenAPI v3 security contract
+        if: steps.check-k8s-only.outputs.k8s_only != 'true'
+        run: go test ./docs -run '^TestOpenAPIV3Security$'
+
       - name: Configure Git
         if: steps.check-k8s-only.outputs.k8s_only != 'true'
         run: |
