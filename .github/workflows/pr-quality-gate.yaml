@@ -325,6 +325,48 @@ jobs:
           name: coverage-report
           path: coverage.out
 
+  # Runs the E2E suite (tests/e2e) whole, with no test skipped, against the API and the
+  # sync worker built from the PR on a real MongoDB and a real Redis. The same suite runs
+  # in the staging deploy against the preview; this is what keeps it in step with the API.
+  e2e:
+    name: E2E (local API)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongodb:
+        image: mongo:latest
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.runCommand({ ping: 1 })'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:latest
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run the E2E suite against a local API
+        env:
+          E2E_MONGODB_URI: mongodb://localhost:27017
+          E2E_REDIS_URI: localhost:6379
+        run: ./scripts/run_e2e_local.sh
+
   build:
     name: Docker Build Dry Run
     runs-on: ubuntu-latest
@@ -381,7 +423,7 @@ jobs:
   summary:
     name: Quality Gate Summary
     runs-on: ubuntu-latest
-    needs: [lint, security-scan, govulncheck, alert-rules, test, build]
+    needs: [lint, security-scan, govulncheck, alert-rules, test, e2e, build]
     if: always()
     permissions:
       pull-requests: write
@@ -410,6 +452,7 @@ jobs:
             | Go Vulnerability Check | ${{ needs.govulncheck.result == 'success' && '✅ Passed' || needs.govulncheck.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }} |
             | Alert Rules (promtool) | ${{ needs.alert-rules.result == 'success' && '✅ Passed' || needs.alert-rules.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }} |
             | Unit Tests | ${{ needs.test.result == 'success' && '✅ Passed' || needs.test.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }} |
+            | E2E (local API) | ${{ needs.e2e.result == 'success' && '✅ Passed' || needs.e2e.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }} |
             | **Coverage** | **${{ needs.test.outputs.coverage_current }}%** (${{ needs.test.outputs.coverage_diff }}%) ${{ needs.test.outputs.coverage_status }} |
             | Docker Build | ${{ needs.build.result == 'success' && '✅ Passed' || needs.build.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }} |
 
@@ -420,7 +463,7 @@ jobs:
 
             ---
 
-            ${{ needs.lint.result == 'success' && needs.security-scan.result == 'success' && needs.govulncheck.result == 'success' && needs.alert-rules.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && '### ✅ All quality checks passed - PR is ready to merge' || '### ❌ Quality gate failed - PR is not ready to merge' }}
+            ${{ needs.lint.result == 'success' && needs.security-scan.result == 'success' && needs.govulncheck.result == 'success' && needs.alert-rules.result == 'success' && needs.test.result == 'success' && needs.e2e.result == 'success' && needs.build.result == 'success' && '### ✅ All quality checks passed - PR is ready to merge' || '### ❌ Quality gate failed - PR is not ready to merge' }}
 
             **Commit**: ${{ github.event.pull_request.head.sha }}
             **Run**: [View Details](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
@@ -432,6 +475,7 @@ jobs:
              [ "${{ needs.govulncheck.result }}" != "success" ] || \
              [ "${{ needs.alert-rules.result }}" != "success" ] || \
              [ "${{ needs.test.result }}" != "success" ] || \
+             [ "${{ needs.e2e.result }}" != "success" ] || \
              [ "${{ needs.build.result }}" != "success" ]; then
             exit 1
           fi
