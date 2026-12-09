@@ -3,9 +3,11 @@ package clients
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -645,4 +647,165 @@ func TestSalesforceClient_DoesNotRetryClientErrors(t *testing.T) {
 	_, err := client.GetCidadao(context.Background(), "14202478754")
 	require.Error(t, err)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&calls))
+}
+
+// Synthetic citizen data an upstream 5xx may echo in its body; none of it may reach an error string.
+const (
+	syntheticSalesforceNome       = "Fulana Sintetica de Tal"
+	syntheticSalesforceEmail      = "fulana.sintetica@example.invalid"
+	syntheticSalesforceTelefone   = "5521900000000"
+	syntheticSalesforceNascimento = "1990-01-02"
+	syntheticSalesforceLogradouro = "Rua Sintetica 123"
+)
+
+func syntheticSalesforceCitizenBody() string {
+	return fmt.Sprintf(`{"nome":%q,"email":%q,"telefone1":%q,"dataNascimento":%q,"endereco":{"logradouro":%q}}`,
+		syntheticSalesforceNome, syntheticSalesforceEmail, syntheticSalesforceTelefone,
+		syntheticSalesforceNascimento, syntheticSalesforceLogradouro)
+}
+
+func assertNoSyntheticSalesforceCitizenData(t *testing.T, text string) {
+	t.Helper()
+	for _, value := range []string{
+		syntheticSalesforceNome, syntheticSalesforceEmail, syntheticSalesforceTelefone,
+		syntheticSalesforceNascimento, syntheticSalesforceLogradouro, "Sintetica",
+	} {
+		assert.NotContains(t, text, value)
+	}
+}
+
+func TestSalesforceAPIError_ServerErrorDoesNotEchoBody(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("X-Correlation-Id", "3f2a9c1e-7b4d-4e8a-9a51-0c6d2e8f1b77")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(syntheticSalesforceCitizenBody()))
+	}))
+	defer srv.Close()
+	client := NewSalesforceClient(srv.URL, time.Second, StaticBearerToken("jwt"))
+
+	operations := map[string]func() error{
+		"get": func() error { _, err := client.GetCidadao(context.Background(), "14202478754"); return err },
+		"patch": func() error {
+			_, err := client.PatchCidadao(context.Background(), "14202478754", NewSalesforcePatch().Put("email", "a@b.com"))
+			return err
+		},
+		"create": func() error {
+			_, err := client.CreateOrUpdateCidadao(context.Background(), &SalesforceCidadaoCreateRequest{CPF: "14202478754", Nome: "Maria"})
+			return err
+		},
+		"exportar": func() error { _, err := client.ExportarCidadao(context.Background(), "14202478754"); return err },
+	}
+	for name, call := range operations {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.Error(t, err)
+
+			var apiErr *SalesforceAPIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+			assert.Equal(t, syntheticSalesforceCitizenBody(), apiErr.Body, "the raw body stays available for control flow")
+
+			// Every rendering a logger, a job field or a wrapped error may use.
+			wrapped := fmt.Errorf("salesforce patch failed: %w", err)
+			for _, text := range []string{
+				err.Error(), wrapped.Error(), fmt.Sprintf("%v", err), fmt.Sprintf("%+v", err), fmt.Sprintf("%s", err),
+			} {
+				assertNoSyntheticSalesforceCitizenData(t, text)
+				assert.Contains(t, text, "status 500")
+				assert.Contains(t, text, "3f2a9c1e-7b4d-4e8a-9a51-0c6d2e8f1b77")
+			}
+			assert.Contains(t, err.Error(), fmt.Sprintf("response body: %d bytes", len(syntheticSalesforceCitizenBody())))
+			assert.Contains(t, err.Error(), "keys: dataNascimento,email,endereco,nome,telefone1")
+
+			encoded, marshalErr := json.Marshal(apiErr)
+			require.NoError(t, marshalErr)
+			assertNoSyntheticSalesforceCitizenData(t, string(encoded))
+		})
+	}
+	assert.Equal(t, int32(len(operations)*salesforceHTTPMaxAttempts), atomic.LoadInt32(&calls), "the retry policy is unchanged")
+}
+
+func TestSalesforceAPIError_EnvelopeKeepsCodeAndMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Correlation-ID", "abc-123")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"errors":[{"code":"DADOS_INVALIDOS","message":"O campo Telefone 1 é obrigatório."}],"nome":"` + syntheticSalesforceNome + `"}`))
+	}))
+	defer srv.Close()
+	client := NewSalesforceClient(srv.URL, time.Second, StaticBearerToken("jwt"))
+
+	_, err := client.GetCidadao(context.Background(), "14202478754")
+	require.Error(t, err)
+	assert.Equal(t, "salesforce API status 400: DADOS_INVALIDOS (O campo Telefone 1 é obrigatório.) [correlation_id=abc-123]", err.Error())
+	assertNoSyntheticSalesforceCitizenData(t, err.Error())
+}
+
+func TestSalesforceAPIError_WithoutEnvelopeOrCorrelation(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"empty", "", "salesforce API status 502 (response body: 0 bytes)"},
+		{"plain text", "Bad Gateway: " + syntheticSalesforceNome, fmt.Sprintf("salesforce API status 502 (response body: %d bytes)", len("Bad Gateway: "+syntheticSalesforceNome))},
+		{"json array", `["` + syntheticSalesforceEmail + `"]`, fmt.Sprintf("salesforce API status 502 (response body: %d bytes)", len(`["`+syntheticSalesforceEmail+`"]`))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			client := NewSalesforceClient(srv.URL, time.Second, StaticBearerToken("jwt"))
+
+			_, err := client.GetCidadao(context.Background(), "14202478754")
+			require.Error(t, err)
+			assert.Equal(t, tc.want, err.Error())
+			assertNoSyntheticSalesforceCitizenData(t, err.Error())
+		})
+	}
+}
+
+func TestSalesforceAPIError_ErrorNeverUsesBody(t *testing.T) {
+	apiErr := &SalesforceAPIError{StatusCode: 500, Body: syntheticSalesforceCitizenBody()}
+	assert.Equal(t, "salesforce API status 500 (response body: 0 bytes)", apiErr.Error())
+}
+
+func TestNewSalesforceAPIError_BodyKeysAndCorrelationAreSanitized(t *testing.T) {
+	longKey := strings.Repeat("k", salesforceMaxBodyKeyLen+1)
+	body := fmt.Sprintf(`{"zeta":1,"alpha":2,%q:"x","%s":"y","11122233344":"z","two words":"w","id.sub-key_1":"v"}`,
+		syntheticSalesforceEmail, longKey)
+
+	header := http.Header{}
+	header.Set("X-Correlation-Id", "not an id: "+syntheticSalesforceNome)
+	header.Set("X-Request-Id", "req-9f1")
+	apiErr := newSalesforceAPIError(http.StatusInternalServerError, header, []byte(body))
+
+	assert.Equal(t, []string{"alpha", "id.sub-key_1", "zeta"}, apiErr.BodyKeys)
+	assert.Equal(t, "req-9f1", apiErr.CorrelationID, "an upstream text that is not an id is ignored")
+	assert.Equal(t, len(body), apiErr.BodyBytes)
+	assertNoSyntheticSalesforceCitizenData(t, apiErr.Error())
+	assert.NotContains(t, apiErr.Error(), "11122233344")
+
+	manyKeys := make([]string, 0, salesforceMaxBodyKeys+5)
+	for i := 0; i < salesforceMaxBodyKeys+5; i++ {
+		manyKeys = append(manyKeys, fmt.Sprintf(`"k%02d":1`, i))
+	}
+	capped := newSalesforceAPIError(http.StatusInternalServerError, nil, []byte("{"+strings.Join(manyKeys, ",")+"}"))
+	assert.Len(t, capped.BodyKeys, salesforceMaxBodyKeys)
+
+	tooLong := http.Header{}
+	tooLong.Set("X-Correlation-Id", strings.Repeat("a", salesforceMaxCorrelID+1))
+	assert.Empty(t, newSalesforceAPIError(http.StatusInternalServerError, tooLong, nil).CorrelationID)
+}
+
+func TestDecodeSalesforceCreateResponse_UnexpectedBodyIsNotEchoed(t *testing.T) {
+	body := `[` + syntheticSalesforceCitizenBody() + `]`
+	_, err := decodeSalesforceCreateResponse([]byte(body))
+	require.Error(t, err)
+	assertNoSyntheticSalesforceCitizenData(t, err.Error())
+	assert.Contains(t, err.Error(), fmt.Sprintf("unexpected body of %d bytes", len(body)))
 }
