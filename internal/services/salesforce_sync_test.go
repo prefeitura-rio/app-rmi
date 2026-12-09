@@ -21,6 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestShouldEnqueueSalesforcePush(t *testing.T) {
@@ -1043,6 +1045,123 @@ func TestHandleSyncFailure_NonRetryableGoesToDLQ(t *testing.T) {
 	var dlq DLQJob
 	require.NoError(t, json.Unmarshal([]byte(raw[0]), &dlq))
 	assert.Empty(t, dlq.OriginalJob.BearerToken)
+}
+
+// Synthetic citizen data that a failing Salesforce response echoes in its body (DEV-1030).
+var syntheticSalesforceCitizenValues = []string{
+	"Fulana Sintetica de Tal",
+	"fulana.sintetica@example.invalid",
+	"5521900000000",
+	"1990-01-02",
+	"Rua Sintetica 123",
+}
+
+const syntheticSalesforceCitizenResponse = `{"nome":"Fulana Sintetica de Tal","email":"fulana.sintetica@example.invalid",` +
+	`"telefone1":"5521900000000","dataNascimento":"1990-01-02","endereco":{"logradouro":"Rua Sintetica 123"}}`
+
+func assertNoSalesforceCitizenData(t *testing.T, where, text string) {
+	t.Helper()
+	for _, value := range syntheticSalesforceCitizenValues {
+		assert.NotContains(t, text, value, "%s carries the Salesforce response body", where)
+	}
+}
+
+// runSalesforcePushAgainst500 runs one salesforce_push job through processJob against an upstream whose
+// 500 response echoes citizen data, and returns the captured logs and the worker (to read the queues).
+func runSalesforcePushAgainst500(t *testing.T, patchStatus, retryCount int) (*SyncWorker, *observer.ObservedLogs) {
+	t.Helper()
+	worker, _, cleanup := setupSyncWorkerTest(t)
+	t.Cleanup(cleanup)
+	logger, logs := observedLogger(zapcore.DebugLevel)
+	worker.logger = logger
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Correlation-Id", "corr-4f2c")
+		if r.Method == http.MethodPatch && patchStatus != http.StatusInternalServerError {
+			w.WriteHeader(patchStatus)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"NAO_ENCONTRADO","message":"not found"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(syntheticSalesforceCitizenResponse))
+	}))
+	t.Cleanup(srv.Close)
+	worker.SetSalesforceClient(clients.NewSalesforceClient(srv.URL, time.Second, clients.StaticBearerToken("ignored")))
+
+	worker.processJob(&SyncJob{
+		ID:          "job-sf-500",
+		Type:        SalesforcePushQueue,
+		Key:         "14202478754",
+		BearerToken: "user-jwt",
+		Data:        SalesforcePushPayload{CPF: "14202478754"},
+		RetryCount:  retryCount,
+		MaxRetries:  5,
+	})
+	return worker, logs
+}
+
+// assertSalesforceFailureLogsAreClean checks every captured entry (message and fields) and returns the
+// "error" field of the entries logged under msg.
+func assertSalesforceFailureLogsAreClean(t *testing.T, logs *observer.ObservedLogs, msg string) string {
+	t.Helper()
+	for _, entry := range logs.All() {
+		assertNoSalesforceCitizenData(t, "log message "+entry.Message, entry.Message)
+		for key, value := range entry.ContextMap() {
+			assertNoSalesforceCitizenData(t, fmt.Sprintf("field %q of log %q", key, entry.Message), fmt.Sprint(value))
+		}
+	}
+	entries := logs.FilterMessage(msg).All()
+	require.Len(t, entries, 1, "expected exactly one %q log", msg)
+	return fmt.Sprint(entries[0].ContextMap()["error"])
+}
+
+func TestProcessJob_SalesforcePushServerError_KeepsResponseBodyOutOfLogsAndDLQ(t *testing.T) {
+	cases := []struct {
+		name        string
+		patchStatus int
+	}{
+		{"patch 500", http.StatusInternalServerError},
+		{"create 500 after patch 404", http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// RetryCount at the limit: the failed attempt moves the job to the DLQ.
+			worker, logs := runSalesforcePushAgainst500(t, tc.patchStatus, 4)
+
+			completed := assertSalesforceFailureLogsAreClean(t, logs, "sync job completed")
+			assert.Contains(t, completed, "status 500")
+			assert.Contains(t, completed, "corr-4f2c")
+			moved := assertSalesforceFailureLogsAreClean(t, logs, "job moved to DLQ")
+			assert.Contains(t, moved, "status 500")
+
+			raw, err := worker.redis.LRange(context.Background(), syncDLQKey(SalesforcePushQueue), 0, -1).Result()
+			require.NoError(t, err)
+			require.Len(t, raw, 1)
+			assertNoSalesforceCitizenData(t, "DLQ job", raw[0])
+			var dlq DLQJob
+			require.NoError(t, json.Unmarshal([]byte(raw[0]), &dlq))
+			assert.Contains(t, dlq.Error, "status 500")
+			assert.Contains(t, dlq.Error, "corr-4f2c")
+			assertNoSalesforceCitizenData(t, "DLQ error", dlq.Error)
+		})
+	}
+}
+
+func TestProcessJob_SalesforcePushServerError_RequeueKeepsResponseBodyOutOfLogsAndQueue(t *testing.T) {
+	worker, logs := runSalesforcePushAgainst500(t, http.StatusInternalServerError, 0)
+
+	completed := assertSalesforceFailureLogsAreClean(t, logs, "sync job completed")
+	assert.Contains(t, completed, "status 500")
+	assert.Len(t, logs.FilterMessage("job re-queued for retry").All(), 1)
+
+	queued, err := worker.redis.LRange(context.Background(), syncQueueKey(SalesforcePushQueue), 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, queued, 1, "the retry policy is unchanged: the job goes back to the queue")
+	assertNoSalesforceCitizenData(t, "requeued job", queued[0])
+
+	dlq, err := worker.redis.LLen(context.Background(), syncDLQKey(SalesforcePushQueue)).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), dlq)
 }
 
 func TestMaybeEnqueueSalesforcePush_SkipsWithoutBearer(t *testing.T) {
