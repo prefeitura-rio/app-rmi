@@ -33,6 +33,7 @@ just dev             # Run API with air hot reload
 ```bash
 just test-cpf <CPF>                    # Test with specific CPF
 just test-coverage                     # Generate coverage report
+just test-e2e-local                    # E2E suite (tests/e2e) against a local API + sync worker on real MongoDB/Redis (just start-deps first)
 ./scripts/test_api.sh <CPF> --auto-token --skip-phone  # Full API test
 ```
 
@@ -199,6 +200,13 @@ When asked to do the "commit thing":
 - **GetCitizenData**: Uses batched Redis operations via `getBatchedSelfDeclaredData()`
 - **UpdateSelfDeclared***: Field-specific queries vs full citizen data retrieval
 - **Sync Workers**: Process background queues with optimized timing
+
+### E2E suite (`tests/e2e`)
+- **Where it runs**: the PR Quality Gate job `e2e` (`scripts/run_e2e_local.sh`: builds `cmd/api` and `cmd/sync`, starts them with `env -i` and no provider, MongoDB and Redis as service containers, runs the suite as the citizen and as the admin service account with `E2E_REQUIRE_AUTH=true` and fails on any `--- SKIP`) and the staging deploy (`deploy-staging.yaml`, step `Run E2E Tests Against Preview`, against the blue-green preview). `go test ./...` skips it without `TEST_BASE_URL`.
+- **Contract**: requests and responses use `internal/models`; a route or body that changes breaks the PR that changes it. A call that must succeed never accepts 404 or a validation 400.
+- **Skips**: without `TEST_BASE_URL` everything skips; with it and without credentials or `TEST_CPF` only the authenticated tests skip (the deploy keeps promoting, with the annotation `E2E authenticated tests skipped`); `E2E_REQUIRE_AUTH=true` makes a missing setting fail. `PUT /citizen/{cpf}/phone` sends the OTP by WhatsApp/SMS, so it runs only with `TEST_ALLOW_OTP_DISPATCH=true` (set by the local script, never against a deployed API).
+- **Data**: `TEST_CPF` must be a demonstration citizen (the environments hold real data); the only phone written is `5521900000001` (no operator allocates `9 0xxx-xxxx`), left opted out; the self-declared address and e-mail are declared again as they were (the API cannot remove them). Details in `tests/e2e/README.md`.
+- **Known limit**: the API answers a write from Redis and a pool of sync workers persists it, in no fixed order, so two writes to the same self-declared value within milliseconds can end with the older one; the suite pauses (`syncSettleTime`) before it restores the citizen.
 
 ### Testing Dependencies
 - **MongoDB**: Requires running instance (use `just start-deps`)
