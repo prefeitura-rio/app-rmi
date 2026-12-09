@@ -25,9 +25,11 @@ import (
 // DEV-1058: a MongoDB duplicate key error (E11000) repeats the values of the unique index, which
 // are the CPF and the phone of the citizen on the verification collection.
 
-// Synthetic personal data (never real).
+// Synthetic personal data (never real). `go test ./...` runs the packages at the same time against
+// the same database, and the handlers tests of DEV-1058 write and delete documents of their own CPF
+// and phone, so these values are different from theirs.
 const (
-	dupKeyCPF   = "00000000191"
+	dupKeyCPF   = "00000020036"
 	dupKeyDDI   = "55"
 	dupKeyDDD   = "21"
 	dupKeyValor = "900000002"

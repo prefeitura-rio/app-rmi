@@ -32,9 +32,11 @@ import (
 // These tests run against a real MongoDB with synthetic data: the collisions come from requests
 // that arrive at the same time, which is the only way the routes reach the E11000 branch.
 
-// Synthetic personal data (never real): a CPF with valid check digits and a phone with DDI.
+// Synthetic personal data (never real): a CPF with valid check digits and a phone with DDI. `go test ./...`
+// runs the packages at the same time against the same database, so the values are not shared with the
+// tests of the other packages (internal/utils has its own).
 const (
-	dupKeyCPF       = "00000000191"
+	dupKeyCPF       = "00000010073"
 	dupKeyDDI       = "55"
 	dupKeyDDD       = "21"
 	dupKeyValor     = "900000001"
