@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -41,17 +43,42 @@ func (s StaticBearerToken) BearerToken(ctx context.Context) (string, error) {
 }
 
 // SalesforceAPIError is returned when Salesforce responds with a non-2xx status.
+//
+// The citizen API may echo personal data (nome, e-mail, telefone, endereço, data de nascimento)
+// in an error response, so Error() never includes Body: it carries only the HTTP status, the
+// code and message of the "errors" envelope, the correlation id, and for a response without an
+// envelope the size and the names of the top-level keys of the body, never its values. Error()
+// ends up in the sync worker logs and in the DLQ job. Body is kept only for control flow (the
+// 409 payload of anonimização) and for the explicit passthrough of the proxy handlers; it must
+// not reach a log, a span, a job field or an error message.
 type SalesforceAPIError struct {
 	StatusCode int
-	Body       string
+	Body       string `json:"-"`
 	Errors     []SalesforceFieldError
+	// CorrelationID is the id the upstream gateway assigned to the request, when it sent one.
+	CorrelationID string
+	// BodyBytes is the size of the response body in bytes.
+	BodyBytes int
+	// BodyKeys are the names of the top-level keys when the body is a JSON object.
+	BodyKeys []string
 }
 
 func (e *SalesforceAPIError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "salesforce API status %d", e.StatusCode)
 	if len(e.Errors) > 0 {
-		return fmt.Sprintf("salesforce API status %d: %s (%s)", e.StatusCode, e.Errors[0].Code, e.Errors[0].Message)
+		fmt.Fprintf(&b, ": %s (%s)", e.Errors[0].Code, e.Errors[0].Message)
+	} else {
+		fmt.Fprintf(&b, " (response body: %d bytes", e.BodyBytes)
+		if len(e.BodyKeys) > 0 {
+			fmt.Fprintf(&b, ", keys: %s", strings.Join(e.BodyKeys, ","))
+		}
+		b.WriteString(")")
 	}
-	return fmt.Sprintf("salesforce API status %d: %s", e.StatusCode, e.Body)
+	if e.CorrelationID != "" {
+		fmt.Fprintf(&b, " [correlation_id=%s]", e.CorrelationID)
+	}
+	return b.String()
 }
 
 // IsNotFound reports whether the error is an HTTP 404.
@@ -685,17 +712,77 @@ func (c *SalesforceClient) doJSONBytesOnce(ctx context.Context, method, path str
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		apiErr := &SalesforceAPIError{
-			StatusCode: resp.StatusCode,
-			Body:       string(respBody),
-		}
-		var env SalesforceErrorBody
-		if json.Unmarshal(respBody, &env) == nil {
-			apiErr.Errors = env.Errors
-		}
-		return nil, apiErr
+		return nil, newSalesforceAPIError(resp.StatusCode, resp.Header, respBody)
 	}
 	return respBody, nil
+}
+
+const (
+	salesforceMaxBodyKeys   = 20
+	salesforceMaxBodyKeyLen = 48
+	salesforceMaxCorrelID   = 128
+)
+
+var (
+	// salesforceCorrelationHeaders are the response headers that may carry the gateway request id.
+	salesforceCorrelationHeaders = []string{"X-Correlation-Id", "X-Request-Id"}
+
+	salesforceCorrelationIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+	salesforceBodyKeyPattern       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+)
+
+// newSalesforceAPIError builds the error of a non-2xx response. The raw body is kept in Body
+// only; Error() uses the derived fields, which hold no value from the body.
+func newSalesforceAPIError(status int, header http.Header, respBody []byte) *SalesforceAPIError {
+	apiErr := &SalesforceAPIError{
+		StatusCode:    status,
+		Body:          string(respBody),
+		CorrelationID: salesforceCorrelationID(header),
+		BodyBytes:     len(respBody),
+		BodyKeys:      salesforceBodyKeys(respBody),
+	}
+	var env SalesforceErrorBody
+	if json.Unmarshal(respBody, &env) == nil {
+		apiErr.Errors = env.Errors
+	}
+	return apiErr
+}
+
+// salesforceCorrelationID returns the correlation id of the response, or "" when the header is
+// absent or does not look like an id (so an arbitrary upstream text never reaches the logs).
+func salesforceCorrelationID(header http.Header) string {
+	for _, name := range salesforceCorrelationHeaders {
+		id := strings.TrimSpace(header.Get(name))
+		if id != "" && len(id) <= salesforceMaxCorrelID && salesforceCorrelationIDPattern.MatchString(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+// salesforceBodyKeys returns the sorted names of the top-level keys of a JSON object body.
+// Only identifier-like names are kept, at most salesforceMaxBodyKeys of them; a key that
+// does not look like a field name is dropped, since it could itself be a personal value.
+func salesforceBodyKeys(body []byte) []string {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		if len(key) <= salesforceMaxBodyKeyLen && salesforceBodyKeyPattern.MatchString(key) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) > salesforceMaxBodyKeys {
+		keys = keys[:salesforceMaxBodyKeys]
+	}
+	return keys
 }
 
 func isSalesforceHTTPRetryable(err error) bool {
@@ -908,13 +995,7 @@ func decodeSalesforceCreateResponse(body []byte) (*SalesforceCidadaoCreateRespon
 		}
 		return out, nil
 	default:
-		return nil, fmt.Errorf("failed to decode salesforce create response: %s", truncateForErr(string(body), 200))
+		// The body may carry personal data: report only its size.
+		return nil, fmt.Errorf("failed to decode salesforce create response: unexpected body of %d bytes", len(body))
 	}
-}
-
-func truncateForErr(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }
