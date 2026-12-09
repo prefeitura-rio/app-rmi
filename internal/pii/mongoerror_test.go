@@ -35,6 +35,13 @@ func TestParseDuplicateKey(t *testing.T) {
 			wantMsg:   "bulk write exception: write errors: [duplicate key error (code 11000, index phone_number_1_memory_name_1)]",
 		},
 		{
+			name:      "newer servers wrap the update error and the bracket stays balanced",
+			text:      `write exception: write errors: [Plan executor error during update :: caused by :: E11000 duplicate key error collection: rmi.phone_verifications index: cpf_1_phone_number_1 dup key: { cpf: "12345678901", phone_number: "5521999990000" }]`,
+			wantOK:    true,
+			wantIndex: "cpf_1_phone_number_1",
+			wantMsg:   "write exception: write errors: [Plan executor error during update :: caused by :: duplicate key error (code 11000, index cpf_1_phone_number_1)]",
+		},
+		{
 			name:      "command error keeps its context",
 			text:      `(DuplicateKey) Plan executor error during findAndModify :: caused by :: E11000 duplicate key error collection: rmi.t index: cpf_1 dup key: { cpf: "12345678901" }`,
 			wantOK:    true,

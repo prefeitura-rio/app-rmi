@@ -67,11 +67,10 @@ func ParseDuplicateKey(text string) (DuplicateKey, bool) {
 	if headAt := strings.LastIndex(head, duplicateKeyHead); headAt >= 0 {
 		prefix = text[:headAt]
 	}
-	// "write exception: write errors: [E11000 ..." keeps its bracket balanced.
-	closing := ""
-	if strings.HasSuffix(prefix, "[") {
-		closing = "]"
-	}
+	// The driver wraps the server message in brackets ("write exception: write errors: [E11000 ..."),
+	// and the closing one went with the cut: put back the ones the prefix leaves open. Some servers
+	// add their own wording before the E11000 ("Plan executor error during update :: caused by :: ").
+	closing := strings.Repeat("]", max(0, strings.Count(prefix, "[")-strings.Count(prefix, "]")))
 
 	return DuplicateKey{
 		Code:    DuplicateKeyCode,

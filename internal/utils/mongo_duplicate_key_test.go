@@ -198,7 +198,9 @@ func TestWriteHelpers_DuplicateKeyErrorHasNoKeyValues(t *testing.T) {
 	_, err = collection.InsertOne(ctx, bson.M{"cpf": "00000000000", "phone_number": "5500000000000"})
 	require.NoError(t, err)
 
-	const wantText = "write exception: write errors: [duplicate key error (code 11000, index cpf_1_phone_number_1)]"
+	// The server wording before the E11000 depends on its version (MongoDB 8 adds "Plan executor error
+	// during update :: caused by ::" to updates), so only the insert has an exact expectation.
+	const wantInsertText = "write exception: write errors: [duplicate key error (code 11000, index cpf_1_phone_number_1)]"
 	clash := bson.M{"$set": bson.M{"cpf": dupKeyCPF, "phone_number": dupKeyPhone}}
 	other := bson.M{"cpf": "00000000000"}
 
@@ -238,8 +240,12 @@ func TestWriteHelpers_DuplicateKeyErrorHasNoKeyValues(t *testing.T) {
 				assert.NotContains(t, err.Error(), secret)
 			}
 			assert.Contains(t, err.Error(), "duplicate key error (code 11000, index cpf_1_phone_number_1)")
-			if name == "InsertOneWithTimeout" || name == "UpdateOneWithTimeout" || name == "UpsertOneWithTimeout" {
-				assert.Equal(t, wantText, err.Error())
+			if name == "InsertOneWithTimeout" {
+				assert.Equal(t, wantInsertText, err.Error())
+			}
+			if name == "UpdateOneWithTimeout" || name == "UpsertOneWithTimeout" {
+				assert.True(t, strings.HasPrefix(err.Error(), "write exception: write errors: ["), err.Error())
+				assert.True(t, strings.HasSuffix(err.Error(), "]"), err.Error())
 			}
 		})
 	}
