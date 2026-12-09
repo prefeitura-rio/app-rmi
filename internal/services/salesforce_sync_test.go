@@ -1164,6 +1164,89 @@ func TestProcessJob_SalesforcePushServerError_RequeueKeepsResponseBodyOutOfLogsA
 	assert.Equal(t, int64(0), dlq)
 }
 
+// syntheticSalesforceTransportCPF is the CPF in the request path of the salesforce_push jobs that
+// fail at the transport level (DEV-1035); it must not reach a log or the DLQ error.
+const syntheticSalesforceTransportCPF = "14202478754"
+
+// runSalesforcePushAgainstClosedServer runs one salesforce_push job through processJob against a
+// Salesforce that refuses the connection, and returns the worker (to read the queues) and the logs.
+func runSalesforcePushAgainstClosedServer(t *testing.T, retryCount int) (*SyncWorker, *observer.ObservedLogs) {
+	t.Helper()
+	worker, _, cleanup := setupSyncWorkerTest(t)
+	t.Cleanup(cleanup)
+	logger, logs := observedLogger(zapcore.DebugLevel)
+	worker.logger = logger
+
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := srv.URL
+	srv.Close()
+	worker.SetSalesforceClient(clients.NewSalesforceClient(closedURL, time.Second, clients.StaticBearerToken("ignored")))
+
+	worker.processJob(&SyncJob{
+		ID:          "job-sf-transport",
+		Type:        SalesforcePushQueue,
+		Key:         syntheticSalesforceTransportCPF,
+		BearerToken: "user-jwt",
+		Data:        SalesforcePushPayload{CPF: syntheticSalesforceTransportCPF},
+		RetryCount:  retryCount,
+		MaxRetries:  5,
+	})
+	return worker, logs
+}
+
+// salesforceTransportFailureLog returns the "error" field of the single entry logged under msg and
+// fails when that entry (message or any field) carries the CPF or the request path.
+func salesforceTransportFailureLog(t *testing.T, logs *observer.ObservedLogs, msg string) string {
+	t.Helper()
+	entries := logs.FilterMessage(msg).All()
+	require.Len(t, entries, 1, "expected exactly one %q log", msg)
+	entry := entries[0]
+	for key, value := range entry.ContextMap() {
+		text := fmt.Sprint(value)
+		assert.NotContains(t, text, syntheticSalesforceTransportCPF, "field %q of log %q carries the CPF", key, msg)
+		assert.NotContains(t, text, "/api/private", "field %q of log %q carries the request URL", key, msg)
+	}
+	return fmt.Sprint(entry.ContextMap()["error"])
+}
+
+func TestProcessJob_SalesforcePushTransportError_KeepsCPFOutOfLogsAndDLQ(t *testing.T) {
+	// RetryCount at the limit: the failed attempt moves the job to the DLQ.
+	worker, logs := runSalesforcePushAgainstClosedServer(t, 4)
+
+	completed := salesforceTransportFailureLog(t, logs, "sync job completed")
+	assert.Contains(t, completed, "salesforce patch failed: failed to execute salesforce request: PATCH:")
+	assert.Contains(t, completed, "connection refused")
+	moved := salesforceTransportFailureLog(t, logs, "job moved to DLQ")
+	assert.Contains(t, moved, "connection refused")
+
+	raw, err := worker.redis.LRange(context.Background(), syncDLQKey(SalesforcePushQueue), 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, raw, 1)
+	var dlq DLQJob
+	require.NoError(t, json.Unmarshal([]byte(raw[0]), &dlq))
+	assert.Contains(t, dlq.Error, "failed to execute salesforce request: PATCH:")
+	assert.Contains(t, dlq.Error, "connection refused")
+	assert.NotContains(t, dlq.Error, syntheticSalesforceTransportCPF)
+	assert.NotContains(t, dlq.Error, "/api/private")
+}
+
+func TestProcessJob_SalesforcePushTransportError_RetryPolicyIsUnchanged(t *testing.T) {
+	worker, logs := runSalesforcePushAgainstClosedServer(t, 0)
+
+	completed := salesforceTransportFailureLog(t, logs, "sync job completed")
+	assert.Contains(t, completed, "connection refused")
+	assert.Len(t, logs.FilterMessage("job re-queued for retry").All(), 1)
+	assert.Empty(t, logs.FilterMessage("job moved to DLQ").All())
+
+	queued, err := worker.redis.LRange(context.Background(), syncQueueKey(SalesforcePushQueue), 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, queued, 1, "a transport failure is retried: the job goes back to the queue")
+
+	dlq, err := worker.redis.LLen(context.Background(), syncDLQKey(SalesforcePushQueue)).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), dlq)
+}
+
 func TestMaybeEnqueueSalesforcePush_SkipsWithoutBearer(t *testing.T) {
 	worker, _, cleanup := setupSyncWorkerTest(t)
 	defer cleanup()
