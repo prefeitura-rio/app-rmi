@@ -908,10 +908,13 @@ func TestSalesforceClient_TransportError_RetryPolicyIsUnchanged(t *testing.T) {
 	assert.True(t, isSalesforceHTTPRetryable(err))
 	assert.NotContains(t, err.Error(), syntheticSalesforceCPF)
 	assert.NotContains(t, err.Error(), "/api/private")
-	// Depending on timing the closed connection reads as EOF or as a reset: the cause is kept either way.
+	// The text of a connection the server closed varies with timing (EOF, connection reset by peer,
+	// "server closed idle connection"): only the operation prefix and a non-empty cause are stable.
+	var transportErr *SalesforceTransportError
+	require.ErrorAs(t, err, &transportErr)
+	assert.Equal(t, http.MethodGet, transportErr.Method)
+	require.Error(t, transportErr.Err)
 	assert.True(t, strings.HasPrefix(err.Error(), "failed to execute salesforce request: GET: "), "unexpected text: %s", err.Error())
-	assert.True(t, strings.HasSuffix(err.Error(), "EOF") || strings.HasSuffix(err.Error(), "connection reset by peer"),
-		"unexpected cause: %s", err.Error())
 }
 
 // blockingSalesforceServer answers no request until the test ends and counts the requests it got.
@@ -935,7 +938,7 @@ func blockingSalesforceServer(t *testing.T, calls *int32) *httptest.Server {
 func TestSalesforceClient_TransportError_ClientTimeoutKeepsCauseAndRetries(t *testing.T) {
 	var calls int32
 	srv := blockingSalesforceServer(t, &calls)
-	client := NewSalesforceClient(srv.URL, 50*time.Millisecond, StaticBearerToken("jwt"))
+	client := NewSalesforceClient(srv.URL, 150*time.Millisecond, StaticBearerToken("jwt"))
 
 	_, err := client.GetCidadao(context.Background(), syntheticSalesforceCPF)
 	require.Error(t, err)
@@ -945,7 +948,9 @@ func TestSalesforceClient_TransportError_ClientTimeoutKeepsCauseAndRetries(t *te
 	require.ErrorAs(t, err, &netErr)
 	assert.True(t, netErr.Timeout())
 	assert.True(t, isSalesforceHTTPRetryable(err))
-	assert.Equal(t, int32(salesforceHTTPMaxAttempts), atomic.LoadInt32(&calls), "a timeout is retried up to the attempt limit")
+	// The handler of an attempt may run a moment after the client gave up on it.
+	assert.Eventually(t, func() bool { return atomic.LoadInt32(&calls) == int32(salesforceHTTPMaxAttempts) },
+		3*time.Second, 10*time.Millisecond, "a timeout is retried up to the attempt limit")
 	assert.NotContains(t, err.Error(), syntheticSalesforceCPF)
 	assert.NotContains(t, err.Error(), "/api/private")
 	assert.Contains(t, err.Error(), "deadline exceeded")
