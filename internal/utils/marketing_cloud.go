@@ -12,6 +12,7 @@ import (
 	"github.com/prefeitura-rio/app-rmi/internal/config"
 	"github.com/prefeitura-rio/app-rmi/internal/logging"
 	"github.com/prefeitura-rio/app-rmi/internal/observability"
+	"github.com/prefeitura-rio/app-rmi/internal/pii"
 	"github.com/prefeitura-rio/app-rmi/internal/utils/httpclient"
 	"go.uber.org/zap"
 )
@@ -174,11 +175,24 @@ func SendMarketingCloudOTP(ctx context.Context, contactKey, phone, code string) 
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		logger.Error("SFMC message request failed",
-			zap.Int("status_code", resp.StatusCode),
-			zap.String("response_body", string(body)))
-		return fmt.Errorf("SFMC message request failed with status: %d", resp.StatusCode)
+		return logSFMCMessageFailure(logger, resp.StatusCode, resp.Header, body)
 	}
 
 	return nil
+}
+
+// logSFMCMessageFailure logs a non-2xx answer of the OTT messages API and returns its error.
+//
+// The request carried the phone number of the citizen and the OTP, and an error response may repeat
+// them, so the body is never logged: only the status, its size, the names of its top-level keys, the
+// error code (when it looks like an identifier) and the correlation id.
+func logSFMCMessageFailure(logger *logging.SafeLogger, status int, header http.Header, body []byte) error {
+	summary := pii.SummarizeResponse(header, body)
+	logger.Error("SFMC message request failed",
+		zap.Int("status_code", status),
+		zap.Int("response_body_bytes", summary.BodyBytes),
+		zap.Strings("response_body_fields", summary.BodyKeys),
+		zap.String("response_error_code", summary.Code),
+		zap.String("correlation_id", summary.CorrelationID))
+	return fmt.Errorf("SFMC message request failed with status: %d", status)
 }
