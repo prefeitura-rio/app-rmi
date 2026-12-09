@@ -105,7 +105,7 @@ func (w *SyncWorker) applySalesforceAnonimizacaoLocked(ctx context.Context, cpf 
 
 	coll := w.mongo.Collection(config.AppConfig.SelfDeclaredCollection)
 	if _, err := coll.UpdateOne(ctx, bson.M{"cpf": cpf}, update, options.Update().SetUpsert(true)); err != nil {
-		return fmt.Errorf("failed to apply salesforce anonimizacao wipe to self_declared: %w", err)
+		return fmt.Errorf("failed to apply salesforce anonimizacao wipe to self_declared: %w", observability.SafeMongoError(err))
 	}
 
 	if err := w.applySalesforceConsentimentoDelta(ctx, cpf, json.RawMessage("null"), now); err != nil {
@@ -159,7 +159,7 @@ func (w *SyncWorker) applySalesforceDeltaLocked(ctx context.Context, cpf, evento
 
 	coll := w.mongo.Collection(config.AppConfig.SelfDeclaredCollection)
 	if _, err := coll.UpdateOne(ctx, bson.M{"cpf": cpf}, update, options.Update().SetUpsert(true)); err != nil {
-		return fmt.Errorf("failed to apply salesforce delta to self_declared: %w", err)
+		return fmt.Errorf("failed to apply salesforce delta to self_declared: %w", observability.SafeMongoError(err))
 	}
 
 	if fieldPresent(fields, "consentimento") {
@@ -719,7 +719,7 @@ func (w *SyncWorker) applySalesforceConsentimentoDelta(ctx context.Context, cpf 
 			options.Update().SetUpsert(true),
 		)
 		if err != nil {
-			return err
+			return observability.SafeMongoError(err)
 		}
 		_ = w.redis.Del(ctx, fmt.Sprintf("user_config:%s", cpf)).Err()
 		return nil
@@ -770,7 +770,7 @@ func (w *SyncWorker) applySalesforceConsentimentoDelta(ctx context.Context, cpf 
 		options.Update().SetUpsert(true),
 	)
 	if err != nil {
-		return err
+		return observability.SafeMongoError(err)
 	}
 	_ = w.redis.Del(ctx, fmt.Sprintf("user_config:%s", cpf)).Err()
 	return nil

@@ -252,7 +252,8 @@ func ensureMinimalCitizen(ctx context.Context, cpf string, claims *models.JWTCla
 	opts := options.Update().SetUpsert(true)
 	_, err := collection.UpdateOne(ctx, filter, update, opts)
 	if err != nil {
-		return nil, err
+		// Two upserts of the same CPF at once collide on the unique cpf index, and the driver text repeats the CPF.
+		return nil, observability.SafeMongoError(err)
 	}
 
 	return &models.Citizen{
@@ -1025,8 +1026,8 @@ func UpdateSelfDeclaredPhone(c *gin.Context) {
 			"db.operation":  "create",
 		})
 		createSpan.End()
-		logger.Error("failed to create phone verification", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "Failed to start phone verification: " + err.Error()})
+		logger.Error("failed to create phone verification", observability.MongoErrorField(err))
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: phoneVerificationFailureMessage(err)})
 		return
 	}
 	createSpan.End()
@@ -3647,6 +3648,18 @@ func getCurrentAddressData(ctx context.Context, cpf string) (*models.Endereco, e
 	}
 
 	return selfDeclared.Endereco, nil
+}
+
+// phoneVerificationFailureMessage is the body of the 500 answered when the verification record of
+// UpdateSelfDeclaredPhone cannot be created. Two identical requests at once (same CPF and phone)
+// collide on the unique index cpf_1_phone_number_1; the driver text of that error repeats the CPF and
+// the phone of the key and the internal database and collection names, so the answer says what
+// happened without it.
+func phoneVerificationFailureMessage(err error) string {
+	if mongo.IsDuplicateKeyError(err) {
+		return "Failed to start phone verification: a verification for this phone number is already in progress"
+	}
+	return "Failed to start phone verification: " + err.Error()
 }
 
 // PhoneDataWithTimestamp holds phone data with its update timestamp

@@ -425,17 +425,18 @@ func CreateMemory(c *gin.Context) {
 		})
 		insertSpan.End()
 
-		// Check for duplicate key error (E11000)
+		// Check for duplicate key error (E11000). The driver text repeats the phone number and the
+		// memory name of the unique index, so only the code and the index name are logged.
 		if mongo.IsDuplicateKeyError(err) {
 			logger.Warn("duplicate memory name for phone number",
 				observability.PhoneField(phoneNumber),
 				zap.String("memory_name", memory.MemoryName),
-				zap.Error(err))
+				observability.MongoErrorField(err))
 			c.JSON(http.StatusConflict, ErrorResponse{Error: "Memory name already exists for this phone number"})
 			return
 		}
 
-		logger.Error("failed to insert memory into MongoDB", zap.Error(err))
+		logger.Error("failed to insert memory into MongoDB", observability.MongoErrorField(err))
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "Internal server error"})
 		return
 	}

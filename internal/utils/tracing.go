@@ -281,9 +281,11 @@ func AddTimingToSpan(span trace.Span, startTime time.Time) {
 }
 
 // RecordErrorInSpan records an error in a span with additional context.
-// CPF, phone and name values are masked and birth dates are dropped (LGPD).
+// CPF, phone and name values are masked and birth dates are dropped (LGPD). A MongoDB duplicate
+// key error (E11000) is recorded without the key values the server puts in its text (the CPF or
+// phone of the unique index): only the code and the index name stay (observability.SafeMongoError).
 func RecordErrorInSpan(span trace.Span, err error, context map[string]interface{}) {
-	span.RecordError(err)
+	span.RecordError(observability.SafeMongoError(err))
 
 	// Add context attributes
 	for k, v := range context {

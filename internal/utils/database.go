@@ -195,7 +195,11 @@ func CreatePhoneVerification(ctx context.Context, data PhoneVerificationData) er
 
 	_, err := config.MongoDB.Collection(config.AppConfig.PhoneVerificationCollection).InsertOne(ctx, verification)
 	if err != nil {
-		logger.Error("failed to create phone verification record", zap.Error(err))
+		// The unique index is (cpf, phone_number): the text of a duplicate key error repeats both.
+		// The error that leaves here (and goes on to the caller's log, span and response) is the
+		// safe one.
+		err = observability.SafeMongoError(err)
+		logger.Error("failed to create phone verification record", observability.MongoErrorField(err))
 		return fmt.Errorf("failed to create verification record: %w", err)
 	}
 
@@ -231,7 +235,9 @@ func UpdateSelfDeclaredPendingPhone(ctx context.Context, cpf string, data PhoneV
 		options.Update().SetUpsert(true),
 	)
 	if err != nil {
-		logger.Error("failed to update pending phone", zap.Error(err))
+		// A concurrent upsert of the same CPF collides on the unique cpf index; the driver text repeats the CPF.
+		err = observability.SafeMongoError(err)
+		logger.Error("failed to update pending phone", observability.MongoErrorField(err))
 		return fmt.Errorf("failed to update pending phone: %w", err)
 	}
 
@@ -351,7 +357,9 @@ func BulkWriteWithWriteConcern(ctx context.Context, collection string, operation
 	// Execute bulk write operation
 	result, err := config.MongoDB.Collection(collection).BulkWrite(ctx, operations, opts)
 	if err != nil {
-		logger.Error("bulk write operation failed", zap.Error(err))
+		// The collection is a parameter: any unique index on a CPF or phone puts it in a duplicate key text.
+		err = observability.SafeMongoError(err)
+		logger.Error("bulk write operation failed", observability.MongoErrorField(err))
 		return nil, fmt.Errorf("bulk write operation failed: %w", err)
 	}
 
@@ -571,7 +579,9 @@ func ExecuteBulkWriteOptimized(ctx context.Context, collection string, operation
 	// Execute bulk write operation
 	result, err := config.MongoDB.Collection(collection).BulkWrite(ctx, operations, opts)
 	if err != nil {
-		logger.Error("bulk write operation failed", zap.Error(err))
+		// The collection is a parameter: any unique index on a CPF or phone puts it in a duplicate key text.
+		err = observability.SafeMongoError(err)
+		logger.Error("bulk write operation failed", observability.MongoErrorField(err))
 		return nil, fmt.Errorf("bulk write operation failed: %w", err)
 	}
 

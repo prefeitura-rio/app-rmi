@@ -283,8 +283,10 @@ func logAuditEventSync(ctx context.Context, auditCtx AuditContext, action, resou
 		return fmt.Errorf("failed to insert audit log: %w", err)
 	}
 
+	// resource_id is the CPF for the self-declared updates (phone, address, e-mail...), so it goes
+	// through the same mask as a cache key.
 	logger.Info("audit event logged successfully",
-		zap.String("resource_id", resourceID),
+		zap.String("resource_id", observability.MaskCacheKey(resourceID)),
 		zap.String("user_id", auditCtx.UserID))
 
 	return nil
