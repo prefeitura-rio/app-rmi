@@ -9,7 +9,28 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/prefeitura-rio/app-rmi/internal/pii"
 )
+
+// dataRelayMaxErrorBody caps how much of an error response is read to summarize it.
+const dataRelayMaxErrorBody = 64 << 10
+
+// DataRelayAPIError is returned when Data Relay responds with a non-2xx status.
+//
+// The mailman API received the e-mail address (and the text) of the citizen, and an error response
+// may repeat it, so the body is never kept: Error() carries only the HTTP status and the
+// ResponseSummary (correlation id, code when it looks like an identifier, body size and names of
+// the top-level keys). Error() ends up in the sync worker logs, the DLQ job and the
+// email_last_error field of the VehicleConductor document.
+type DataRelayAPIError struct {
+	StatusCode int
+	pii.ResponseSummary
+}
+
+func (e *DataRelayAPIError) Error() string {
+	return fmt.Sprintf("data relay API returned status %d (%s)", e.StatusCode, e.ResponseSummary)
+}
 
 // DataRelayClient talks to the Data Relay API (mailman) for transactional email.
 type DataRelayClient struct {
@@ -82,8 +103,12 @@ func (c *DataRelayClient) SendEmail(ctx context.Context, req *EmailRequest) erro
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("data relay API returned status %d: %s", resp.StatusCode, string(body))
+		// A read error only shortens the summary; the body itself is never reported.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, dataRelayMaxErrorBody))
+		return &DataRelayAPIError{
+			StatusCode:      resp.StatusCode,
+			ResponseSummary: pii.SummarizeResponse(resp.Header, body),
+		}
 	}
 	return nil
 }
