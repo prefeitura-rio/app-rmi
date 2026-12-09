@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -46,11 +47,11 @@ func (s StaticBearerToken) BearerToken(ctx context.Context) (string, error) {
 //
 // The citizen API may echo personal data (nome, e-mail, telefone, endereço, data de nascimento)
 // in an error response, so Error() never includes Body: it carries only the HTTP status, the
-// code and message of the "errors" envelope, the correlation id, and for a response without an
-// envelope the size and the names of the top-level keys of the body, never its values. Error()
-// ends up in the sync worker logs and in the DLQ job. Body is kept only for control flow (the
-// 409 payload of anonimização) and for the explicit passthrough of the proxy handlers; it must
-// not reach a log, a span, a job field or an error message.
+// code and message of the "errors" envelope (each cut at a fixed number of runes), the correlation
+// id, and for a response without an envelope the size and the names of the top-level keys of the
+// body, never its values. Error() ends up in the sync worker logs and in the DLQ job. Body is kept
+// only for control flow (the 409 payload of anonimização) and for the explicit passthrough of the
+// proxy handlers; it must not reach a log, a span, a job field or an error message.
 type SalesforceAPIError struct {
 	StatusCode int
 	Body       string `json:"-"`
@@ -67,7 +68,9 @@ func (e *SalesforceAPIError) Error() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "salesforce API status %d", e.StatusCode)
 	if len(e.Errors) > 0 {
-		fmt.Fprintf(&b, ": %s (%s)", e.Errors[0].Code, e.Errors[0].Message)
+		fmt.Fprintf(&b, ": %s (%s)",
+			truncateRunes(e.Errors[0].Code, salesforceMaxErrorCodeLen),
+			truncateRunes(e.Errors[0].Message, salesforceMaxErrorMessageLen))
 	} else {
 		fmt.Fprintf(&b, " (response body: %d bytes", e.BodyBytes)
 		if len(e.BodyKeys) > 0 {
@@ -105,6 +108,41 @@ func (e *SalesforceAPIError) IsRetryable() bool {
 		return true
 	}
 	return e.StatusCode >= 500 && e.StatusCode <= 599
+}
+
+// SalesforceTransportError is returned when the HTTP exchange with Salesforce fails before a
+// response is available: connection refused, DNS, TLS, timeout, redirect loop, canceled context.
+//
+// http.Client.Do wraps the cause in a *url.Error whose text carries the whole request URL, and the
+// URL has the citizen identifier in its path (/api/private/cidadao/{cpf}, .../anonimizar,
+// .../exportar, .../consentimento). That text reaches the sync worker logs, the retry queue, the
+// DLQ job and the proxy and login logs, so the *url.Error is dropped: the error keeps only the
+// HTTP method and the cause ("dial tcp 127.0.0.1:1: connect: connection refused", "context
+// deadline exceeded"). Unwrap returns the cause, so errors.Is(err, context.DeadlineExceeded) and
+// errors.As(err, &net.Error) still work.
+type SalesforceTransportError struct {
+	Method string
+	Err    error
+}
+
+func (e *SalesforceTransportError) Error() string {
+	return fmt.Sprintf("failed to execute salesforce request: %s: %v", e.Method, e.Err)
+}
+
+func (e *SalesforceTransportError) Unwrap() error { return e.Err }
+
+// withoutRequestURL returns the cause of a *url.Error, dropping the request URL that net/http and
+// http.NewRequest put in its text. An error that is not (and does not wrap) a *url.Error is
+// returned as is.
+func withoutRequestURL(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	if urlErr.Err == nil {
+		return errors.New("request failed")
+	}
+	return urlErr.Err
 }
 
 // SalesforceFieldError matches Salesforce error payloads.
@@ -689,7 +727,8 @@ func (c *SalesforceClient) doJSONBytesOnce(ctx context.Context, method, path str
 
 	httpReq, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create salesforce request: %w", err)
+		// A URL that does not parse is echoed by the *url.Error, path (and CPF) included.
+		return nil, fmt.Errorf("failed to create salesforce request: %w", withoutRequestURL(err))
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
@@ -703,7 +742,7 @@ func (c *SalesforceClient) doJSONBytesOnce(ctx context.Context, method, path str
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to execute salesforce request: %w", err)
+		return nil, &SalesforceTransportError{Method: method, Err: withoutRequestURL(err)}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -721,6 +760,12 @@ const (
 	salesforceMaxBodyKeys   = 20
 	salesforceMaxBodyKeyLen = 48
 	salesforceMaxCorrelID   = 128
+
+	// salesforceMaxErrorCodeLen and salesforceMaxErrorMessageLen bound the code and message of the
+	// "errors" envelope in SalesforceAPIError.Error(): the body read can be 1 MiB, and a gateway that
+	// echoes citizen data into a message would otherwise copy all of it to the logs and the DLQ.
+	salesforceMaxErrorCodeLen    = 64
+	salesforceMaxErrorMessageLen = 200
 )
 
 var (
@@ -746,6 +791,14 @@ func newSalesforceAPIError(status int, header http.Header, respBody []byte) *Sal
 		apiErr.Errors = env.Errors
 	}
 	return apiErr
+}
+
+// truncateRunes returns s cut to at most limit runes, with "..." appended when it was cut.
+func truncateRunes(s string, limit int) string {
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	return string([]rune(s)[:limit]) + "..."
 }
 
 // salesforceCorrelationID returns the correlation id of the response, or "" when the header is
@@ -793,9 +846,11 @@ func isSalesforceHTTPRetryable(err error) bool {
 	if errors.As(err, &apiErr) {
 		return apiErr.IsRetryable()
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "failed to execute salesforce request") ||
-		strings.Contains(msg, "failed to read salesforce response")
+	var transportErr *SalesforceTransportError
+	if errors.As(err, &transportErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "failed to read salesforce response")
 }
 
 // isSalesforcePatchAck reports whether the PATCH body is an update acknowledgement

@@ -3,14 +3,18 @@ package clients
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -808,4 +812,248 @@ func TestDecodeSalesforceCreateResponse_UnexpectedBodyIsNotEchoed(t *testing.T) 
 	require.Error(t, err)
 	assertNoSyntheticSalesforceCitizenData(t, err.Error())
 	assert.Contains(t, err.Error(), fmt.Sprintf("unexpected body of %d bytes", len(body)))
+}
+
+// syntheticSalesforceCPF is the citizen identifier put in the request path of the transport failure
+// tests (DEV-1035); no rendering of the resulting error may carry it.
+const syntheticSalesforceCPF = "14202478754"
+
+// closedSalesforceServerURL returns the URL of a server that is no longer listening, so every
+// request to it fails with "connection refused".
+func closedSalesforceServerURL(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := srv.URL
+	srv.Close()
+	return closedURL
+}
+
+// salesforceOperationsWithIdentifierInPath runs every client operation whose request path carries
+// an identifier of the citizen (CPF, numeroSolicitacao, protocolo) or none at all.
+func salesforceOperationsWithIdentifierInPath(client *SalesforceClient) map[string]struct {
+	call       func() error
+	identifier string
+} {
+	ctx := context.Background()
+	type op = struct {
+		call       func() error
+		identifier string
+	}
+	return map[string]op{
+		"get": {func() error { _, err := client.GetCidadao(ctx, syntheticSalesforceCPF); return err }, syntheticSalesforceCPF},
+		"patch": {func() error {
+			_, err := client.PatchCidadao(ctx, syntheticSalesforceCPF, NewSalesforcePatch().Put("email", "a@b.com"))
+			return err
+		}, syntheticSalesforceCPF},
+		"create": {func() error {
+			_, err := client.CreateOrUpdateCidadao(ctx, &SalesforceCidadaoCreateRequest{CPF: syntheticSalesforceCPF, Nome: "Maria"})
+			return err
+		}, ""},
+		"exportar":   {func() error { _, err := client.ExportarCidadao(ctx, syntheticSalesforceCPF); return err }, syntheticSalesforceCPF},
+		"anonimizar": {func() error { _, err := client.AnonimizarCidadao(ctx, syntheticSalesforceCPF); return err }, syntheticSalesforceCPF},
+		"consentimento": {func() error {
+			return client.PatchCidadaoConsentimento(ctx, syntheticSalesforceCPF, &SalesforceConsentimentoPatchRequest{Categoria: "PREF_X", Acao: "optin"})
+		}, syntheticSalesforceCPF},
+		"anonimizacao": {func() error { _, err := client.GetAnonimizacao(ctx, "SOL-"+syntheticSalesforceCPF); return err }, syntheticSalesforceCPF},
+		"chamados":     {func() error { _, err := client.ListChamados(ctx); return err }, ""},
+		"chamado":      {func() error { _, err := client.GetChamado(ctx, "PROTO-"+syntheticSalesforceCPF); return err }, syntheticSalesforceCPF},
+	}
+}
+
+func TestSalesforceClient_TransportError_KeepsRequestURLOutOfTheError(t *testing.T) {
+	client := NewSalesforceClient(closedSalesforceServerURL(t), time.Second, StaticBearerToken("jwt"))
+
+	for name, op := range salesforceOperationsWithIdentifierInPath(client) {
+		t.Run(name, func(t *testing.T) {
+			err := op.call()
+			require.Error(t, err)
+
+			// Every rendering a logger, a job field or a wrapped error may use.
+			wrapped := fmt.Errorf("salesforce patch failed: %w", err)
+			for _, text := range []string{
+				err.Error(), wrapped.Error(), fmt.Sprintf("%v", err), fmt.Sprintf("%+v", err), fmt.Sprintf("%s", err),
+			} {
+				if op.identifier != "" {
+					assert.NotContains(t, text, op.identifier)
+				}
+				assert.NotContains(t, text, "/api/private", "the request URL must not reach the error")
+				assert.NotContains(t, text, "http://")
+				assert.Contains(t, text, "failed to execute salesforce request")
+				assert.Contains(t, text, "connection refused", "the cause stays")
+			}
+		})
+	}
+}
+
+func TestSalesforceClient_TransportError_RetryPolicyIsUnchanged(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	var accepted int32
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			atomic.AddInt32(&accepted, 1)
+			_ = conn.Close() // the client sees EOF instead of a response
+		}
+	}()
+
+	client := NewSalesforceClient("http://"+ln.Addr().String(), time.Second, StaticBearerToken("jwt"))
+	_, err = client.GetCidadao(context.Background(), syntheticSalesforceCPF)
+	require.Error(t, err)
+	assert.Equal(t, int32(salesforceHTTPMaxAttempts), atomic.LoadInt32(&accepted), "a transport failure is retried up to the attempt limit")
+	assert.True(t, isSalesforceHTTPRetryable(err))
+	assert.NotContains(t, err.Error(), syntheticSalesforceCPF)
+	assert.NotContains(t, err.Error(), "/api/private")
+	// Depending on timing the closed connection reads as EOF or as a reset: the cause is kept either way.
+	assert.True(t, strings.HasPrefix(err.Error(), "failed to execute salesforce request: GET: "), "unexpected text: %s", err.Error())
+	assert.True(t, strings.HasSuffix(err.Error(), "EOF") || strings.HasSuffix(err.Error(), "connection reset by peer"),
+		"unexpected cause: %s", err.Error())
+}
+
+// blockingSalesforceServer answers no request until the test ends and counts the requests it got.
+func blockingSalesforceServer(t *testing.T, calls *int32) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(calls, 1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+	return srv
+}
+
+func TestSalesforceClient_TransportError_ClientTimeoutKeepsCauseAndRetries(t *testing.T) {
+	var calls int32
+	srv := blockingSalesforceServer(t, &calls)
+	client := NewSalesforceClient(srv.URL, 50*time.Millisecond, StaticBearerToken("jwt"))
+
+	_, err := client.GetCidadao(context.Background(), syntheticSalesforceCPF)
+	require.Error(t, err)
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	assert.True(t, netErr.Timeout())
+	assert.True(t, isSalesforceHTTPRetryable(err))
+	assert.Equal(t, int32(salesforceHTTPMaxAttempts), atomic.LoadInt32(&calls), "a timeout is retried up to the attempt limit")
+	assert.NotContains(t, err.Error(), syntheticSalesforceCPF)
+	assert.NotContains(t, err.Error(), "/api/private")
+	assert.Contains(t, err.Error(), "deadline exceeded")
+}
+
+func TestSalesforceClient_TransportError_ContextDeadlineKeepsCause(t *testing.T) {
+	var calls int32
+	srv := blockingSalesforceServer(t, &calls)
+	client := NewSalesforceClient(srv.URL, time.Minute, StaticBearerToken("jwt"))
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := client.PatchCidadao(ctx, syntheticSalesforceCPF, NewSalesforcePatch().Put("email", "a@b.com"))
+	require.Error(t, err)
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, err.Error(), syntheticSalesforceCPF)
+	assert.NotContains(t, err.Error(), "/api/private")
+}
+
+func TestSalesforceClient_InvalidBaseURLKeepsRequestURLOutOfTheError(t *testing.T) {
+	client := NewSalesforceClient("https://sf host", time.Second, StaticBearerToken("jwt"))
+
+	_, err := client.GetCidadao(context.Background(), syntheticSalesforceCPF)
+	require.Error(t, err)
+
+	assert.Contains(t, err.Error(), "failed to create salesforce request")
+	assert.Contains(t, err.Error(), "invalid character")
+	assert.NotContains(t, err.Error(), syntheticSalesforceCPF)
+	assert.NotContains(t, err.Error(), "/api/private")
+	assert.NotContains(t, err.Error(), "sf host")
+	assert.False(t, isSalesforceHTTPRetryable(err), "a request that cannot be built is not retried")
+	assert.False(t, errors.Is(err, context.DeadlineExceeded))
+}
+
+func TestSalesforceClient_TransportError_IsTypedAndKeepsMethodAndCause(t *testing.T) {
+	client := NewSalesforceClient(closedSalesforceServerURL(t), time.Second, StaticBearerToken("jwt"))
+	cases := []struct {
+		name   string
+		method string
+		call   func() error
+	}{
+		{"get", http.MethodGet, func() error { _, err := client.GetCidadao(context.Background(), syntheticSalesforceCPF); return err }},
+		{"patch", http.MethodPatch, func() error {
+			_, err := client.PatchCidadao(context.Background(), syntheticSalesforceCPF, NewSalesforcePatch().Put("email", "a@b.com"))
+			return err
+		}},
+		{"anonimizar", http.MethodPost, func() error {
+			_, err := client.AnonimizarCidadao(context.Background(), syntheticSalesforceCPF)
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			require.Error(t, err)
+
+			var transportErr *SalesforceTransportError
+			require.ErrorAs(t, err, &transportErr)
+			assert.Equal(t, tc.method, transportErr.Method)
+			assert.True(t, isSalesforceHTTPRetryable(err))
+
+			var apiErr *SalesforceAPIError
+			assert.False(t, errors.As(err, &apiErr), "no HTTP response was received")
+
+			var opErr *net.OpError
+			require.ErrorAs(t, err, &opErr, "the cause is reachable through Unwrap")
+			assert.True(t, strings.HasPrefix(err.Error(), "failed to execute salesforce request: "+tc.method+": dial tcp "),
+				"unexpected text: %s", err.Error())
+			assert.True(t, strings.HasSuffix(err.Error(), "connect: connection refused"),
+				"unexpected text: %s", err.Error())
+		})
+	}
+}
+
+func TestWithoutRequestURL(t *testing.T) {
+	cause := errors.New("connection refused")
+	urlErr := &url.Error{Op: "Get", URL: "http://sf.example/api/private/cidadao/" + syntheticSalesforceCPF, Err: cause}
+
+	assert.Same(t, cause, withoutRequestURL(urlErr))
+	assert.Same(t, cause, withoutRequestURL(fmt.Errorf("outer: %w", urlErr)), "a wrapped *url.Error is found too")
+
+	plain := errors.New("not a url error")
+	assert.Same(t, plain, withoutRequestURL(plain))
+
+	empty := withoutRequestURL(&url.Error{Op: "Get", URL: "http://sf.example/" + syntheticSalesforceCPF})
+	require.Error(t, empty)
+	assert.NotContains(t, empty.Error(), syntheticSalesforceCPF)
+}
+
+func TestSalesforceAPIError_EnvelopeCodeAndMessageAreBounded(t *testing.T) {
+	longCode := strings.Repeat("C", salesforceMaxErrorCodeLen*4)
+	longMessage := strings.Repeat("ç", salesforceMaxErrorMessageLen*100) // multi-byte runes: cut on a rune boundary
+	body, err := json.Marshal(SalesforceErrorBody{Errors: []SalesforceFieldError{{Code: longCode, Message: longMessage}}})
+	require.NoError(t, err)
+
+	apiErr := newSalesforceAPIError(http.StatusBadRequest, nil, body)
+	text := apiErr.Error()
+
+	assert.Equal(t, fmt.Sprintf("salesforce API status 400: %s... (%s...)",
+		strings.Repeat("C", salesforceMaxErrorCodeLen), strings.Repeat("ç", salesforceMaxErrorMessageLen)), text)
+	assert.True(t, utf8.ValidString(text))
+	assert.Equal(t, longCode, apiErr.Errors[0].Code, "the envelope is kept whole for control flow and the proxy")
+	assert.Equal(t, longMessage, apiErr.Errors[0].Message)
+
+	atLimit := &SalesforceAPIError{StatusCode: 400, Errors: []SalesforceFieldError{{
+		Code:    strings.Repeat("C", salesforceMaxErrorCodeLen),
+		Message: strings.Repeat("m", salesforceMaxErrorMessageLen),
+	}}}
+	assert.NotContains(t, atLimit.Error(), "...", "a value at the limit is not cut")
 }
