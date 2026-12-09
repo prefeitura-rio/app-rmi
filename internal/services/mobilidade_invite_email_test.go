@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestBuildMobilidadeInviteEmail(t *testing.T) {
@@ -848,4 +850,165 @@ func TestDataRelayEmailSender_Send(t *testing.T) {
 	assert.Equal(t, []interface{}{"joao@example.com"}, got["to_addresses"])
 	assert.Equal(t, "Convite", got["subject"])
 	assert.Equal(t, false, got["is_html_body"])
+}
+
+// Synthetic citizen data that a failing Data Relay response echoes in its body (DEV-1032).
+const (
+	dataRelayEchoEmail = "eco.sintetico@example.invalid"
+	dataRelayEchoPhone = "5521900001111"
+	dataRelayEchoBody  = `{"code":"INVALID_RECIPIENT","detail":"cannot deliver to ` + dataRelayEchoEmail + ` (` + dataRelayEchoPhone + `)",` +
+		`"input":{"to_addresses":["` + dataRelayEchoEmail + `"],"telefone":"` + dataRelayEchoPhone + `"}}`
+)
+
+func assertNoDataRelayEcho(t *testing.T, where, text string) {
+	t.Helper()
+	for _, value := range []string{dataRelayEchoEmail, dataRelayEchoPhone, "cannot deliver"} {
+		assert.NotContains(t, text, value, "%s carries the Data Relay response body", where)
+	}
+}
+
+// newFailingDataRelayServer answers every mailman call with a 422 whose body echoes citizen data.
+func newFailingDataRelayServer(t *testing.T) *clients.DataRelayClient {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "corr-9d1e")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(dataRelayEchoBody))
+	}))
+	t.Cleanup(srv.Close)
+	return clients.NewDataRelayClient(srv.URL, "k", time.Second)
+}
+
+func TestProcessMobilidadeInviteEmail_DataRelayError_KeepsResponseBodyOut(t *testing.T) {
+	sender := NewDataRelayEmailSender(newFailingDataRelayServer(t), nil)
+
+	err := ProcessMobilidadeInviteEmail(context.Background(), sender, MobilidadeInviteEmailPayload{
+		ConductorID: primitive.NewObjectID().Hex(),
+		NotifyEmail: "convidado@example.com",
+		OwnerName:   "Ana",
+		DisplayName: "Bike",
+	}, "https://pref.rio")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "send invite email")
+	assert.Contains(t, err.Error(), "status 422")
+	assert.Contains(t, err.Error(), "code: INVALID_RECIPIENT")
+	assert.Contains(t, err.Error(), "corr-9d1e")
+	assertNoDataRelayEcho(t, "error", err.Error())
+
+	var apiErr *clients.DataRelayAPIError
+	require.True(t, errors.As(err, &apiErr), "the typed error must survive the wrapping")
+	assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
+}
+
+// runInviteEmailAgainstFailingDataRelay runs one invite job through processJob with the real Data Relay
+// sender against an upstream whose 422 response echoes citizen data. It returns the worker (to read the
+// queues), the captured logs and the id of the conductor document the status is persisted on.
+func runInviteEmailAgainstFailingDataRelay(t *testing.T, retryCount int) (*SyncWorker, *observer.ObservedLogs, primitive.ObjectID) {
+	t.Helper()
+	worker, db, cleanup := setupSyncWorkerTest(t)
+	t.Cleanup(cleanup)
+	logger, logs := observedLogger(zapcore.DebugLevel)
+	worker.logger = logger
+	worker.SetEmailSender(NewDataRelayEmailSender(newFailingDataRelayServer(t), logger))
+
+	previous := config.AppConfig.MobilidadeConductorCollection
+	config.AppConfig.MobilidadeConductorCollection = "test_mobilidade_invite_error_conductors"
+	t.Cleanup(func() { config.AppConfig.MobilidadeConductorCollection = previous })
+	collection := db.Collection("test_mobilidade_invite_error_conductors")
+	ctx := context.Background()
+	_ = collection.Drop(ctx)
+	t.Cleanup(func() { _ = collection.Drop(ctx) })
+
+	condID := primitive.NewObjectID()
+	_, err := collection.InsertOne(ctx, bson.M{"_id": condID, "email_status": string(models.InviteEmailStatusQueued)})
+	require.NoError(t, err)
+
+	worker.processJob(&SyncJob{
+		ID:         "job-invite-data-relay-422",
+		Type:       MobilidadeInviteEmailQueue,
+		Key:        condID.Hex(),
+		Collection: MobilidadeInviteEmailQueue,
+		Data: MobilidadeInviteEmailPayload{
+			ConductorID: condID.Hex(),
+			NotifyEmail: "convidado@example.com",
+			OwnerName:   "Ana",
+			DisplayName: "Bike",
+		},
+		Timestamp:  time.Now().UTC(),
+		RetryCount: retryCount,
+		MaxRetries: 3,
+	})
+	return worker, logs, condID
+}
+
+// assertInviteFailureLogsAreClean checks every captured entry (message and fields) and returns the
+// "error" field of the entries logged under msg.
+func assertInviteFailureLogsAreClean(t *testing.T, logs *observer.ObservedLogs, msg string) string {
+	t.Helper()
+	for _, entry := range logs.All() {
+		assertNoDataRelayEcho(t, "log message "+entry.Message, entry.Message)
+		for key, value := range entry.ContextMap() {
+			assertNoDataRelayEcho(t, fmt.Sprintf("field %q of log %q", key, entry.Message), fmt.Sprint(value))
+		}
+	}
+	entries := logs.FilterMessage(msg).All()
+	require.Len(t, entries, 1, "expected exactly one %q log", msg)
+	return fmt.Sprint(entries[0].ContextMap()["error"])
+}
+
+func TestProcessJob_InviteEmailDataRelayError_KeepsResponseBodyOutOfLogsDLQAndDocument(t *testing.T) {
+	// RetryCount at the limit: the failed attempt moves the job to the DLQ.
+	worker, logs, condID := runInviteEmailAgainstFailingDataRelay(t, 2)
+
+	failed := assertInviteFailureLogsAreClean(t, logs, "mobilidade invite email failed")
+	assert.Contains(t, failed, "status 422")
+	completed := assertInviteFailureLogsAreClean(t, logs, "sync job completed")
+	assert.Contains(t, completed, "status 422")
+	moved := assertInviteFailureLogsAreClean(t, logs, "job moved to DLQ")
+	assert.Contains(t, moved, "status 422")
+
+	ctx := context.Background()
+	raw, err := worker.redis.LRange(ctx, syncDLQKey(MobilidadeInviteEmailQueue), 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, raw, 1)
+	assertNoDataRelayEcho(t, "DLQ job", raw[0])
+	var dlq DLQJob
+	require.NoError(t, json.Unmarshal([]byte(raw[0]), &dlq))
+	assert.Contains(t, dlq.Error, "status 422")
+	assert.Contains(t, dlq.Error, "corr-9d1e")
+
+	var stored bson.M
+	require.NoError(t, config.MongoDB.Collection(config.AppConfig.MobilidadeConductorCollection).FindOne(ctx, bson.M{"_id": condID}).Decode(&stored))
+	assert.Equal(t, string(models.InviteEmailStatusFailed), stored["email_status"])
+	lastError, ok := stored["email_last_error"].(string)
+	require.True(t, ok, "email_last_error must hold the failure text")
+	assert.Contains(t, lastError, "status 422")
+	assert.Contains(t, lastError, "corr-9d1e")
+	assertNoDataRelayEcho(t, "email_last_error", lastError)
+}
+
+func TestProcessJob_InviteEmailDataRelayError_RequeueKeepsResponseBodyOutOfLogsAndQueue(t *testing.T) {
+	worker, logs, condID := runInviteEmailAgainstFailingDataRelay(t, 0)
+
+	completed := assertInviteFailureLogsAreClean(t, logs, "sync job completed")
+	assert.Contains(t, completed, "status 422")
+	assert.Len(t, logs.FilterMessage("job re-queued for retry").All(), 1)
+
+	ctx := context.Background()
+	queued, err := worker.redis.LRange(ctx, syncQueueKey(MobilidadeInviteEmailQueue), 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, queued, 1, "the retry policy is unchanged: the job goes back to the queue")
+	assertNoDataRelayEcho(t, "requeued job", queued[0])
+
+	dlq, err := worker.redis.LLen(ctx, syncDLQKey(MobilidadeInviteEmailQueue)).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), dlq)
+
+	var stored bson.M
+	require.NoError(t, config.MongoDB.Collection(config.AppConfig.MobilidadeConductorCollection).FindOne(ctx, bson.M{"_id": condID}).Decode(&stored))
+	lastError, _ := stored["email_last_error"].(string)
+	assert.Contains(t, lastError, "status 422")
+	assertNoDataRelayEcho(t, "email_last_error", lastError)
 }
