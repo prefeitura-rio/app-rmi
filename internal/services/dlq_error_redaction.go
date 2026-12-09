@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,13 @@ import (
 // code and message of the "errors" envelope, size of the body and names of its top-level keys).
 // The rest of the item (original_job, failed_at, field order) stays byte for byte, so the retry
 // and DLQ policy and the runbook's reprocessing steps are unchanged.
+//
+// DEV-1042: before DEV-1035, a failed HTTP exchange with Salesforce was stored as
+// `failed to execute salesforce request: <Op> "<request URL>": <cause>` (the *url.Error text of
+// net/http), and a request that could not be built as `failed to create salesforce request:
+// parse "<request URL>": <reason>`. The URL has the CPF of the citizen in its path
+// (/api/private/cidadao/{cpf}, .../anonimizar, .../exportar, .../consentimento), so the same
+// sweep rewrites those items to the text the client produces since DEV-1035, without the URL.
 
 const (
 	// dlqErrorSweepPageSize is how many DLQ items one LRANGE reads.
@@ -43,6 +51,11 @@ const (
 	// replaces it (the old code truncated the body, so its real size is not known).
 	salesforceCreateDecodePrefix    = "failed to decode salesforce create response: "
 	salesforceDecodeSizeUnavailable = "unexpected body (size unavailable)"
+
+	// salesforceRequestFailedCause stands for the cause of a request error that is empty, cannot be
+	// read (a truncated quoted URL) or still carries a URL: the text of the error is only kept when
+	// it is known to hold no request URL.
+	salesforceRequestFailedCause = "request failed"
 )
 
 var (
@@ -63,6 +76,16 @@ var (
 	// salesforceDecodeSafeRe lists what may follow "failed to decode salesforce create response: ":
 	// the encoding/json errors and the size-only form of DEV-1030. Anything else is a body prefix.
 	salesforceDecodeSafeRe = regexp.MustCompile(`^(?:unexpected body of [0-9]+ bytes|unexpected body \(size unavailable\)|unexpected end of JSON input|EOF|json: .*|invalid character .*)$`)
+
+	// salesforceRequestErrorMarkerRe finds the start of the error of a request that failed before
+	// a response ("execute": http.Client.Do, "create": http.NewRequest). Since DEV-1035 what follows
+	// is "<METHOD>: <cause>" (execute) or "<cause>" (create); before it, the *url.Error text.
+	salesforceRequestErrorMarkerRe = regexp.MustCompile(`failed to (execute|create) salesforce request: `)
+
+	// urlErrorOpRe is the start of the text of a *url.Error: its Op ("Get", "Patch", "Post",
+	// "parse"), a space and the quoted URL ("%s %q: %s"). The form since DEV-1035 never has a
+	// quote right after a word and a space ("PATCH: dial tcp ...", "invalid character ...").
+	urlErrorOpRe = regexp.MustCompile(`^([A-Za-z]+) "`)
 
 	// salesforceBodyKeyRe keeps only identifier-like key names: a key that does not look like a
 	// field name could itself be a personal value.
@@ -111,6 +134,83 @@ func redactSalesforceCreateDecodeBody(text string) (string, bool) {
 		return text, false
 	}
 	return text[:end] + salesforceDecodeSizeUnavailable, true
+}
+
+// redactSalesforceError returns text without the Salesforce response body and without the request
+// URL that old versions embedded in the error, and whether it changed anything. It is idempotent.
+func redactSalesforceError(text string) (string, bool) {
+	text, bodyChanged := redactSalesforceResponseBody(text)
+	text, urlChanged := redactSalesforceRequestURL(text)
+	return text, bodyChanged || urlChanged
+}
+
+// redactSalesforceRequestURL rewrites the errors of a Salesforce request that failed before a
+// response, as versions before DEV-1035 wrote them, to the form the client produces now:
+//
+//	failed to execute salesforce request: Patch "<url>": <cause>  ->  ...request: PATCH: <cause>
+//	failed to create salesforce request: parse "<url>": <reason>  ->  ...request: <reason>
+//
+// The *url.Error text is "<Op> <%q of the URL>: <cause>", so the URL is read as a Go quoted string
+// and everything up to the next request error (or the end of the text) is its cause. The cause
+// ("dial tcp ...: connect: connection refused", "context deadline exceeded ...") is kept; one that
+// is empty, cannot be read or still holds a URL becomes "request failed". Text already in the
+// safe form (the output of this function, or of the client since DEV-1035) has no `<Op> "` after
+// the marker and comes back unchanged.
+func redactSalesforceRequestURL(text string) (string, bool) {
+	var out strings.Builder
+	changed := false
+	rest := text
+	for {
+		loc := salesforceRequestErrorMarkerRe.FindStringSubmatchIndex(rest)
+		if loc == nil {
+			break
+		}
+		kind := rest[loc[2]:loc[3]]
+		out.WriteString(rest[:loc[1]])
+		rest = rest[loc[1]:]
+
+		match := urlErrorOpRe.FindStringSubmatch(rest)
+		if match == nil {
+			continue
+		}
+		op := match[1]
+		end := len(rest)
+		if next := salesforceRequestErrorMarkerRe.FindStringIndex(rest); next != nil {
+			end = next[0]
+		}
+		cause := salesforceURLErrorCause(rest[len(op)+1 : end])
+		if kind == "execute" {
+			out.WriteString(strings.ToUpper(op))
+			out.WriteString(": ")
+		}
+		out.WriteString(cause)
+		rest = rest[end:]
+		changed = true
+	}
+	out.WriteString(rest)
+	return out.String(), changed
+}
+
+// salesforceURLErrorCause returns the cause of a *url.Error from the text after its Op: the quoted
+// URL, ": " and the cause. It returns salesforceRequestFailedCause when the quoted URL is not a
+// complete Go string, no cause follows it or the cause still has a URL in it.
+func salesforceURLErrorCause(afterOp string) string {
+	quoted, err := strconv.QuotedPrefix(afterOp)
+	if err != nil {
+		return salesforceRequestFailedCause
+	}
+	rest := afterOp[len(quoted):]
+	if !strings.HasPrefix(rest, ": ") {
+		return salesforceRequestFailedCause
+	}
+	cause := rest[len(": "):]
+	// A cause that looks like another *url.Error would be read as one by the next sweep (the create
+	// form has no "<METHOD>: " in front of it), so it is not kept either.
+	if strings.TrimSpace(cause) == "" || strings.Contains(cause, "://") || strings.HasPrefix(cause, "%!") ||
+		urlErrorOpRe.MatchString(cause) {
+		return salesforceRequestFailedCause
+	}
+	return cause
 }
 
 // salesforceBodySummary describes a response body without any of its values: " (response body:
@@ -178,7 +278,7 @@ func redactDLQItemError(item string) (string, bool) {
 		if err := json.Unmarshal(raw, &text); err != nil {
 			return item, false
 		}
-		redacted, changed := redactSalesforceResponseBody(text)
+		redacted, changed := redactSalesforceError(text)
 		if !changed {
 			return item, false
 		}
@@ -254,7 +354,8 @@ func (s *SyncService) startDLQErrorRedaction() {
 }
 
 // redactDLQErrors rewrites the "error" field of the DLQ items that still hold a Salesforce
-// response body (DEV-1031), in every DLQ of the sync queues. It is idempotent and safe to run
+// response body (DEV-1031) or the URL of a Salesforce request (DEV-1042), in every DLQ of the
+// sync queues. It is idempotent and safe to run
 // from several pods at once (each replacement is a compare-and-set), so every worker start runs
 // it. A failure on one DLQ is logged and does not stop the others.
 func (s *SyncService) redactDLQErrors(ctx context.Context) dlqErrorSweepStats {

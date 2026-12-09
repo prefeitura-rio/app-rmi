@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/prefeitura-rio/app-rmi/internal/clients"
 	"github.com/prefeitura-rio/app-rmi/internal/config"
 	"github.com/prefeitura-rio/app-rmi/internal/logging"
 	"github.com/prefeitura-rio/app-rmi/internal/redisclient"
@@ -26,6 +29,10 @@ const (
 	dlqTestBirthDate = "1990-01-01"
 	dlqTestAddress   = "Rua Sintetica 100"
 )
+
+// dlqTestCPF is the synthetic citizen identifier the Salesforce request URLs of the DEV-1042 tests
+// carry in their path (the same value dlqTestItem puts in original_job.key).
+const dlqTestCPF = "11144477735"
 
 var dlqTestPersonalValues = []string{dlqTestName, dlqTestEmail, dlqTestPhone, dlqTestBirthDate, dlqTestAddress}
 
@@ -244,6 +251,391 @@ func TestRedactDLQItemError_LeavesOtherItemsAlone(t *testing.T) {
 	}
 }
 
+// assertNoRequestURL checks the text carries neither the synthetic CPF nor any part of a request URL.
+func assertNoRequestURL(t *testing.T, text string) {
+	t.Helper()
+	assert.NotContains(t, text, dlqTestCPF)
+	assert.NotContains(t, text, "/api/private")
+	assert.NotContains(t, text, "://")
+	assert.NotContains(t, text, "sf.example.invalid")
+}
+
+func TestRedactSalesforceRequestURL_RewritesTheURL(t *testing.T) {
+	const host = "https://sf.example.invalid"
+	const refused = "dial tcp 10.1.2.3:443: connect: connection refused"
+	const timeout = "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "get of the citizen",
+			in:   `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `": ` + refused,
+			want: `failed to execute salesforce request: GET: ` + refused,
+		},
+		{
+			name: "patch of the citizen, wrapped by the push handler",
+			in:   `salesforce patch failed: failed to execute salesforce request: Patch "` + host + `/api/private/cidadao/` + dlqTestCPF + `": ` + refused,
+			want: `salesforce patch failed: failed to execute salesforce request: PATCH: ` + refused,
+		},
+		{
+			name: "create-or-update has no identifier in the path",
+			in:   `salesforce create-or-update after 404 failed: failed to execute salesforce request: Post "` + host + `/api/private/cidadao": ` + refused,
+			want: `salesforce create-or-update after 404 failed: failed to execute salesforce request: POST: ` + refused,
+		},
+		{
+			name: "anonimizar",
+			in:   `failed to execute salesforce request: Post "` + host + `/api/private/cidadao/` + dlqTestCPF + `/anonimizar": ` + timeout,
+			want: `failed to execute salesforce request: POST: ` + timeout,
+		},
+		{
+			name: "exportar",
+			in:   `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `/exportar": ` + timeout,
+			want: `failed to execute salesforce request: GET: ` + timeout,
+		},
+		{
+			name: "consentimento",
+			in:   `failed to execute salesforce request: Patch "` + host + `/api/private/cidadao/` + dlqTestCPF + `/consentimento": context deadline exceeded`,
+			want: `failed to execute salesforce request: PATCH: context deadline exceeded`,
+		},
+		{
+			name: "identifier in the query string and a port",
+			in:   `failed to execute salesforce request: Get "http://127.0.0.1:8443/api/private/chamados?cpf=` + dlqTestCPF + `": EOF`,
+			want: `failed to execute salesforce request: GET: EOF`,
+		},
+		{
+			name: "put and delete keep the method",
+			in:   `failed to execute salesforce request: Put "` + host + `/x/` + dlqTestCPF + `": EOF`,
+			want: `failed to execute salesforce request: PUT: EOF`,
+		},
+		{
+			name: "quote and backslash inside the quoted URL",
+			in:   `failed to execute salesforce request: Get "` + host + `/a\"b\\` + dlqTestCPF + `": ` + refused,
+			want: `failed to execute salesforce request: GET: ` + refused,
+		},
+		{
+			name: "cause after the retry join of the sync worker",
+			in:   "maximum retries exceeded\nfailed to execute salesforce request: Patch \"" + host + "/api/private/cidadao/" + dlqTestCPF + "\": " + refused,
+			want: "maximum retries exceeded\nfailed to execute salesforce request: PATCH: " + refused,
+		},
+		{
+			name: "two request errors in one text",
+			in: `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `": ` + refused +
+				"\n" + `failed to execute salesforce request: Patch "` + host + `/api/private/cidadao/` + dlqTestCPF + `": ` + timeout,
+			want: `failed to execute salesforce request: GET: ` + refused + "\n" + `failed to execute salesforce request: PATCH: ` + timeout,
+		},
+		{
+			name: "request that could not be built keeps only the reason",
+			in:   `failed to create salesforce request: parse "https://sf host/api/private/cidadao/` + dlqTestCPF + `": invalid character " " in host name`,
+			want: `failed to create salesforce request: invalid character " " in host name`,
+		},
+		{
+			name: "request that could not be built, wrapped",
+			in:   `salesforce patch failed: failed to create salesforce request: parse "https://sf.example.invalid:abc/api/private/cidadao/` + dlqTestCPF + `": invalid port ":abc" after host`,
+			want: `salesforce patch failed: failed to create salesforce request: invalid port ":abc" after host`,
+		},
+		{
+			name: "cause that still holds a URL is dropped",
+			in:   `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `": failed to parse Location header "` + host + `/api/private/cidadao/` + dlqTestCPF + `": bad`,
+			want: `failed to execute salesforce request: GET: request failed`,
+		},
+		{
+			name: "empty cause",
+			in:   `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `": `,
+			want: `failed to execute salesforce request: GET: request failed`,
+		},
+		{
+			name: "cause that looks like a url error is not kept, so a second pass cannot misread it",
+			in:   `failed to create salesforce request: parse "` + host + `/api/private/cidadao/` + dlqTestCPF + `": Foo "bar" baz`,
+			want: `failed to create salesforce request: request failed`,
+		},
+		{
+			name: "nil cause as fmt prints it",
+			in:   `failed to create salesforce request: parse "` + host + `/api/private/cidadao/` + dlqTestCPF + `": %!s(<nil>)`,
+			want: `failed to create salesforce request: request failed`,
+		},
+		{
+			name: "no cause after the URL",
+			in:   `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `"`,
+			want: `failed to execute salesforce request: GET: request failed`,
+		},
+		{
+			name: "text cut inside the URL",
+			in:   `failed to execute salesforce request: Get "` + host + `/api/private/cidadao/11144`,
+			want: `failed to execute salesforce request: GET: request failed`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed := redactSalesforceRequestURL(tt.in)
+			assert.True(t, changed)
+			assert.Equal(t, tt.want, got)
+			assertNoRequestURL(t, got)
+
+			again, changedAgain := redactSalesforceRequestURL(got)
+			assert.False(t, changedAgain, "the safe form must be left alone")
+			assert.Equal(t, got, again)
+
+			viaError, changedViaError := redactSalesforceError(tt.in)
+			assert.True(t, changedViaError)
+			assert.Equal(t, tt.want, viaError)
+		})
+	}
+}
+
+func TestRedactSalesforceRequestURL_LeavesSafeTextAlone(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+	}{
+		{"transport error since DEV-1035", "failed to execute salesforce request: PATCH: dial tcp 10.1.2.3:443: connect: connection refused"},
+		{"transport error with a timeout cause", "salesforce patch failed: failed to execute salesforce request: GET: context deadline exceeded (Client.Timeout exceeded while awaiting headers)"},
+		{"request error since DEV-1035", `failed to create salesforce request: invalid character " " in host name`},
+		{"request error with a quoted value in the reason", `failed to create salesforce request: invalid port ":abc" after host`},
+		{"request error without URL error", `failed to create salesforce request: net/http: invalid method "FOO BAR"`},
+		{"request error, request failed", "failed to create salesforce request: request failed"},
+		{"read error", "failed to read salesforce response: unexpected EOF"},
+		{"envelope", "salesforce patch failed: salesforce API status 400: DADOS_INVALIDOS (O campo Telefone 1 é obrigatório.)"},
+		{"summary", "salesforce API status 500 (response body: 120 bytes, keys: email,nome)"},
+		{"marker words in other text", "retry: failed to execute salesforce request later"},
+		{"static message", "salesforce push failed: bearer token expired"},
+		{"other error with a URL", `redis: Get "http://localhost:6379/x": connection refused`},
+		{"empty", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed := redactSalesforceRequestURL(tt.in)
+			assert.False(t, changed)
+			assert.Equal(t, tt.in, got)
+
+			viaError, changedViaError := redactSalesforceError(tt.in)
+			assert.False(t, changedViaError)
+			assert.Equal(t, tt.in, viaError)
+		})
+	}
+}
+
+// TestRedactSalesforceError_BodyAndURL checks the two redactions compose on one text.
+func TestRedactSalesforceError_BodyAndURL(t *testing.T) {
+	in := `failed to execute salesforce request: Patch "https://sf.example.invalid/api/private/cidadao/` + dlqTestCPF + `": EOF` +
+		"\nsalesforce API status 500: " + dlqTestCitizenBody
+	got, changed := redactSalesforceError(in)
+	require.True(t, changed)
+	assert.Equal(t, "failed to execute salesforce request: PATCH: EOF\n"+
+		fmt.Sprintf("salesforce API status 500 (response body: %d bytes, keys: dataNascimento,email,endereco,nome,telefone)", len(dlqTestCitizenBody)), got)
+	assertNoRequestURL(t, got)
+	assertNoPersonalValue(t, got)
+}
+
+// oldSalesforceRequestError builds the error the client returned before DEV-1035 for a failed
+// exchange: the *url.Error of the real http.Client, wrapped as "failed to execute salesforce
+// request: %w". This is the text the DLQ items of that time hold.
+func oldSalesforceRequestError(t *testing.T, httpClient *http.Client, method, rawURL string) string {
+	t.Helper()
+	req, err := http.NewRequest(method, rawURL, nil)
+	require.NoError(t, err)
+	resp, err := httpClient.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	return fmt.Errorf("failed to execute salesforce request: %w", err).Error()
+}
+
+// closedServerURL returns the URL of a server that is no longer listening.
+func closedServerURL(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := srv.URL
+	srv.Close()
+	return closedURL
+}
+
+// TestRedactSalesforceRequestURL_RealErrorsMatchTheClientSinceDEV1035 builds the old text with the
+// real net/http (a closed server, as the issue describes) and compares the rewrite with what the
+// current client returns for the same failure: the DLQ item of the past reads like a new one.
+func TestRedactSalesforceRequestURL_RealErrorsMatchTheClientSinceDEV1035(t *testing.T) {
+	ctx := context.Background()
+	baseURL := closedServerURL(t)
+	client := clients.NewSalesforceClient(baseURL, time.Second, clients.StaticBearerToken("jwt"))
+	httpClient := &http.Client{Timeout: time.Second}
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		call   func() error
+	}{
+		{"get", http.MethodGet, "/api/private/cidadao/" + dlqTestCPF, func() error { _, err := client.GetCidadao(ctx, dlqTestCPF); return err }},
+		{"patch", http.MethodPatch, "/api/private/cidadao/" + dlqTestCPF, func() error {
+			_, err := client.PatchCidadao(ctx, dlqTestCPF, clients.NewSalesforcePatch().Put("email", "a@b.com"))
+			return err
+		}},
+		{"create", http.MethodPost, "/api/private/cidadao", func() error {
+			_, err := client.CreateOrUpdateCidadao(ctx, &clients.SalesforceCidadaoCreateRequest{CPF: dlqTestCPF})
+			return err
+		}},
+		{"exportar", http.MethodGet, "/api/private/cidadao/" + dlqTestCPF + "/exportar", func() error { _, err := client.ExportarCidadao(ctx, dlqTestCPF); return err }},
+		{"anonimizar", http.MethodPost, "/api/private/cidadao/" + dlqTestCPF + "/anonimizar", func() error { _, err := client.AnonimizarCidadao(ctx, dlqTestCPF); return err }},
+		{"consentimento", http.MethodPatch, "/api/private/cidadao/" + dlqTestCPF + "/consentimento", func() error {
+			return client.PatchCidadaoConsentimento(ctx, dlqTestCPF, &clients.SalesforceConsentimentoPatchRequest{Categoria: "PREF_X", Acao: "optin"})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := oldSalesforceRequestError(t, httpClient, tc.method, baseURL+tc.path)
+			if strings.Contains(tc.path, dlqTestCPF) {
+				require.Contains(t, old, dlqTestCPF, "the old text carries the identifier")
+			}
+			err := tc.call()
+			require.Error(t, err)
+
+			got, changed := redactSalesforceRequestURL(old)
+			assert.True(t, changed)
+			assert.Equal(t, err.Error(), got, "the rewrite of the old text is the text the client returns now")
+			assertNoRequestURL(t, got)
+			assert.Contains(t, got, "connection refused", "the cause stays")
+		})
+	}
+}
+
+func TestRedactSalesforceRequestURL_RealTimeoutAndInvalidURLMatchTheClientSinceDEV1035(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("client timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+		timeout := 150 * time.Millisecond
+		old := oldSalesforceRequestError(t, &http.Client{Timeout: timeout}, http.MethodGet, srv.URL+"/api/private/cidadao/"+dlqTestCPF)
+		require.Contains(t, old, dlqTestCPF)
+
+		client := clients.NewSalesforceClient(srv.URL, timeout, clients.StaticBearerToken("jwt"))
+		_, err := client.GetCidadao(ctx, dlqTestCPF)
+		require.Error(t, err)
+
+		got, changed := redactSalesforceRequestURL(old)
+		assert.True(t, changed)
+		assert.Equal(t, err.Error(), got)
+		assert.Contains(t, got, "deadline exceeded")
+		assertNoRequestURL(t, got)
+	})
+
+	t.Run("request that cannot be built", func(t *testing.T) {
+		const badBase = "https://sf.example.invalid host"
+		_, buildErr := http.NewRequest(http.MethodGet, badBase+"/api/private/cidadao/"+dlqTestCPF, nil)
+		require.Error(t, buildErr)
+		old := fmt.Errorf("failed to create salesforce request: %w", buildErr).Error()
+		require.Contains(t, old, dlqTestCPF, "the old text echoes the URL")
+
+		client := clients.NewSalesforceClient(badBase, time.Second, clients.StaticBearerToken("jwt"))
+		_, err := client.GetCidadao(ctx, dlqTestCPF)
+		require.Error(t, err)
+
+		got, changed := redactSalesforceRequestURL(old)
+		assert.True(t, changed)
+		assert.Equal(t, err.Error(), got)
+		assert.Contains(t, got, "invalid character")
+		assertNoRequestURL(t, got)
+	})
+}
+
+func TestRedactDLQItemError_RewritesTheRequestURLAndKeepsTheRest(t *testing.T) {
+	oldError := `salesforce patch failed: failed to execute salesforce request: Patch "https://sf.example.invalid/api/private/cidadao/` + dlqTestCPF + `": dial tcp 10.1.2.3:443: connect: connection refused`
+	newError := `salesforce patch failed: failed to execute salesforce request: PATCH: dial tcp 10.1.2.3:443: connect: connection refused`
+	quotedOld, err := json.Marshal(oldError)
+	require.NoError(t, err)
+	quotedNew, err := json.Marshal(newError)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		item string
+	}{
+		{
+			name: "compact, as the worker writes it",
+			item: `{"original_job":{"id":"j1","type":"salesforce_push","key":"` + dlqTestCPF + `","data":{"big":12345678901234567890,"html":"<b>&</b>"},"retry_count":3},"error":` + string(quotedOld) + `,"failed_at":"2026-12-09T12:00:00.123456789-03:00"}`,
+		},
+		{
+			name: "error first and extra spaces",
+			item: `{ "error" : ` + string(quotedOld) + ` , "failed_at" : "2026-12-09T12:00:00Z", "original_job" : {"data":{"n":1.50}} }`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed := redactDLQItemError(tt.item)
+			require.True(t, changed)
+			assert.Equal(t, strings.Replace(tt.item, string(quotedOld), string(quotedNew), 1), got,
+				"only the value of error may change, the other bytes stay")
+
+			var decoded DLQJob
+			require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+			assert.Equal(t, newError, decoded.Error)
+			assertNoRequestURL(t, decoded.Error)
+
+			again, changedAgain := redactDLQItemError(got)
+			assert.False(t, changedAgain)
+			assert.Equal(t, got, again)
+		})
+	}
+}
+
+func TestRedactDLQItemError_RealDLQJobWithTheRequestURL(t *testing.T) {
+	job := DLQJob{
+		OriginalJob: SyncJob{
+			ID:         "job-1",
+			Type:       SalesforcePushQueue,
+			Key:        dlqTestCPF,
+			Data:       map[string]interface{}{"cpf": dlqTestCPF, "contador": float64(7)},
+			Timestamp:  time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC),
+			RetryCount: 3,
+			MaxRetries: 3,
+		},
+		Error:    `salesforce patch failed: failed to execute salesforce request: Patch "https://sf.example.invalid/api/private/cidadao/` + dlqTestCPF + `": context deadline exceeded`,
+		FailedAt: time.Date(2026, 12, 9, 12, 1, 0, 0, time.UTC),
+	}
+	raw, err := json.Marshal(job)
+	require.NoError(t, err)
+
+	got, changed := redactDLQItemError(string(raw))
+	require.True(t, changed)
+
+	var decoded DLQJob
+	require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+	assert.Equal(t, "salesforce patch failed: failed to execute salesforce request: PATCH: context deadline exceeded", decoded.Error)
+	assertNoRequestURL(t, decoded.Error)
+	// original_job is the job as it ran (data of the citizen by design of the DLQ): untouched.
+	assert.Equal(t, job.OriginalJob, decoded.OriginalJob)
+	assert.True(t, decoded.FailedAt.Equal(job.FailedAt))
+	assert.Less(t, strings.Index(got, `"original_job"`), strings.Index(got, `"error"`), "field order is kept")
+	assert.Less(t, strings.Index(got, `"error"`), strings.Index(got, `"failed_at"`), "field order is kept")
+}
+
+func TestRedactDLQItemError_LeavesSafeRequestErrorsAlone(t *testing.T) {
+	for _, errText := range []string{
+		"failed to execute salesforce request: PATCH: dial tcp 10.1.2.3:443: connect: connection refused",
+		`failed to create salesforce request: invalid character " " in host name`,
+		"salesforce patch failed: salesforce API status 400: DADOS_INVALIDOS (campo inválido)",
+		"salesforce API status 500 (response body: 120 bytes, keys: email,nome)",
+		"mongo timeout",
+	} {
+		item := dlqTestItem(t, SalesforcePushQueue, 1, errText)
+		got, changed := redactDLQItemError(item)
+		assert.False(t, changed, errText)
+		assert.Equal(t, item, got, errText)
+	}
+}
+
 func TestDLQErrorSweepTargets(t *testing.T) {
 	var keys []string
 	for _, target := range dlqErrorSweepTargets() {
@@ -375,6 +767,107 @@ func TestSyncService_RedactDLQErrors_RewritesOnlyTheErrorOfDirtyItems(t *testing
 	again := svc.redactDLQErrors(ctx)
 	assert.Zero(t, again.Rewritten, "a second run finds nothing to rewrite")
 	assert.Equal(t, stats.Inspected, again.Inspected)
+}
+
+func TestSyncService_RedactDLQErrors_RewritesTheRequestURLOfTransportErrors(t *testing.T) {
+	rc := newDLQRedactionRedis(t)
+	svc := NewSyncService(rc, nil, 1, logging.GetLogger())
+	ctx := context.Background()
+
+	const refused = "dial tcp 10.1.2.3:443: connect: connection refused"
+	const host = "https://sf.example.invalid"
+	// Each dirty text, the text the sweep must leave in the item, and clean texts that stay as they are.
+	pairs := []struct{ old, want string }{
+		{`salesforce patch failed: failed to execute salesforce request: Patch "` + host + `/api/private/cidadao/` + dlqTestCPF + `": ` + refused,
+			`salesforce patch failed: failed to execute salesforce request: PATCH: ` + refused},
+		{`failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`,
+			`failed to execute salesforce request: GET: context deadline exceeded (Client.Timeout exceeded while awaiting headers)`},
+		{`failed to execute salesforce request: Post "` + host + `/api/private/cidadao/` + dlqTestCPF + `/anonimizar": ` + refused,
+			`failed to execute salesforce request: POST: ` + refused},
+		{`failed to execute salesforce request: Get "` + host + `/api/private/cidadao/` + dlqTestCPF + `/exportar": ` + refused,
+			`failed to execute salesforce request: GET: ` + refused},
+		{`failed to execute salesforce request: Patch "` + host + `/api/private/cidadao/` + dlqTestCPF + `/consentimento": ` + refused,
+			`failed to execute salesforce request: PATCH: ` + refused},
+		{`failed to create salesforce request: parse "https://sf host/api/private/cidadao/` + dlqTestCPF + `": invalid character " " in host name`,
+			`failed to create salesforce request: invalid character " " in host name`},
+	}
+	clean := []string{
+		"failed to execute salesforce request: PATCH: " + refused,                              // DEV-1035 form
+		`failed to create salesforce request: invalid character " " in host name`,              // DEV-1035 form
+		"salesforce patch failed: salesforce API status 400: DADOS_INVALIDOS (campo inválido)", // envelope
+		"salesforce API status 500 (response body: 120 bytes, keys: email,nome)",               // DEV-1030
+		"jwt expired", // other error
+		"failed to read salesforce response: unexpected EOF", // other Salesforce error
+	}
+
+	// 450 items span three LRANGE pages (200, 200, 50); dirty and clean items alternate across them.
+	errTexts := make([]string, 450)
+	wantTexts := make([]string, len(errTexts))
+	wantRewritten := 0
+	for i := range errTexts {
+		if i%2 == 0 {
+			pair := pairs[(i/2)%len(pairs)]
+			errTexts[i], wantTexts[i] = pair.old, pair.want
+			wantRewritten++
+		} else {
+			errTexts[i] = clean[(i/2)%len(clean)]
+			wantTexts[i] = errTexts[i]
+		}
+	}
+
+	// push LPUSHes the items the way moveToDLQ does, so that the list reads in the order of texts
+	// (head first) and item n carries texts[n].
+	push := func(key, queue string, texts []string) {
+		for i := len(texts) - 1; i >= 0; i-- {
+			require.NoError(t, rc.LPush(ctx, key, dlqTestItem(t, queue, i, texts[i])).Err())
+		}
+	}
+	wantItems := func(queue string, wants []string) []string {
+		items := make([]string, len(wants))
+		for i, want := range wants {
+			items[i] = dlqTestItem(t, queue, i, want)
+		}
+		return items
+	}
+
+	pushKey := syncDLQKey(SalesforcePushQueue)
+	push(pushKey, SalesforcePushQueue, errTexts)
+	// The key older versions wrote the reliable queues to, and a queue that is not reliable.
+	legacyKey := "sync:dlq:" + SalesforceSyncQueue
+	legacyTexts := []string{pairs[0].old, clean[4], pairs[5].old}
+	legacyWants := []string{pairs[0].want, clean[4], pairs[5].want}
+	push(legacyKey, SalesforceSyncQueue, legacyTexts)
+	otherKey := syncDLQKey("citizen")
+	otherTexts := []string{"mongo timeout", pairs[1].old}
+	otherWants := []string{"mongo timeout", pairs[1].want}
+	push(otherKey, "citizen", otherTexts)
+
+	stats := svc.redactDLQErrors(ctx)
+	assert.Equal(t, wantRewritten+2+1, stats.Rewritten)
+	assert.Equal(t, 450+3+2, stats.Inspected)
+	assert.Zero(t, stats.Conflicts)
+
+	for key, want := range map[string][]string{
+		pushKey:   wantItems(SalesforcePushQueue, wantTexts),
+		legacyKey: wantItems(SalesforceSyncQueue, legacyWants),
+		otherKey:  wantItems("citizen", otherWants),
+	} {
+		got, err := rc.LRange(ctx, key, 0, -1).Result()
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "list %s: same order, only the dirty errors rewritten, the rest of each item identical", key)
+		for _, item := range got {
+			var decoded DLQJob
+			require.NoError(t, json.Unmarshal([]byte(item), &decoded))
+			assertNoRequestURL(t, decoded.Error)
+		}
+	}
+
+	again := svc.redactDLQErrors(ctx)
+	assert.Zero(t, again.Rewritten, "a second run finds nothing to rewrite")
+	assert.Equal(t, stats.Inspected, again.Inspected)
+	got, err := rc.LRange(ctx, pushKey, 0, -1).Result()
+	require.NoError(t, err)
+	assert.Equal(t, wantItems(SalesforcePushQueue, wantTexts), got)
 }
 
 func TestSyncService_RedactDLQErrors_ReplacementIsCompareAndSet(t *testing.T) {
