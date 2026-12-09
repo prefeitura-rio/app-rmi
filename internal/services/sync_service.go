@@ -21,6 +21,8 @@ type SyncService struct {
 	logger       *logging.SafeLogger
 	metrics      *Metrics
 	degradedMode *DegradedMode
+	// cancelDLQRedaction stops the DLQ error redaction (DEV-1031) started by Start.
+	cancelDLQRedaction context.CancelFunc
 }
 
 // NewSyncService creates a new sync service
@@ -45,6 +47,9 @@ func (s *SyncService) Start() {
 	// Start degraded mode monitoring
 	go s.degradedMode.StartMonitoring()
 
+	// Rewrite the DLQ errors that still hold a Salesforce response body (DEV-1031), once per start.
+	s.startDLQErrorRedaction()
+
 	// Start workers
 	for i := 0; i < s.workerCount; i++ {
 		worker := NewSyncWorker(s.redis, s.mongo, i, s.logger, s.metrics, s.degradedMode)
@@ -67,6 +72,10 @@ func (s *SyncService) Stop() {
 
 	// Stop degraded mode monitoring
 	s.degradedMode.Stop()
+
+	if s.cancelDLQRedaction != nil {
+		s.cancelDLQRedaction()
+	}
 
 	// Stop all workers
 	for _, worker := range s.workers {
