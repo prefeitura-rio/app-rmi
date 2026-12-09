@@ -630,7 +630,7 @@ func (s *CFLookupService) storeCFLookup(ctx context.Context, cfLookup *models.CF
 	opts := options.Update().SetUpsert(true)
 	_, err := collection.UpdateOne(ctx, filter, update, opts)
 	if err != nil {
-		return fmt.Errorf("failed to upsert CF lookup: %w", err)
+		return fmt.Errorf("failed to upsert CF lookup: %w", observability.SafeMongoError(err))
 	}
 
 	s.logger.Debug("CF lookup stored successfully",

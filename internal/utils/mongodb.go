@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/prefeitura-rio/app-rmi/internal/observability"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -60,7 +61,8 @@ func UpdateOneWithTimeout(ctx context.Context, collection *mongo.Collection, fil
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	return collection.UpdateOne(ctx, filter, update)
+	res, err := collection.UpdateOne(ctx, filter, update)
+	return res, observability.SafeMongoError(err)
 }
 
 // UpsertOneWithTimeout performs a MongoDB Upsert operation with timeout
@@ -69,7 +71,8 @@ func UpsertOneWithTimeout(ctx context.Context, collection *mongo.Collection, fil
 	defer cancel()
 
 	opts := options.Update().SetUpsert(true)
-	return collection.UpdateOne(ctx, filter, update, opts)
+	res, err := collection.UpdateOne(ctx, filter, update, opts)
+	return res, observability.SafeMongoError(err)
 }
 
 // InsertOneWithTimeout performs a MongoDB InsertOne operation with timeout
@@ -77,7 +80,8 @@ func InsertOneWithTimeout(ctx context.Context, collection *mongo.Collection, doc
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	return collection.InsertOne(ctx, document)
+	res, err := collection.InsertOne(ctx, document)
+	return res, observability.SafeMongoError(err)
 }
 
 // DeleteOneWithTimeout performs a MongoDB DeleteOne operation with timeout

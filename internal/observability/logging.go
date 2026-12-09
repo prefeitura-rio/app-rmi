@@ -1,13 +1,16 @@
 package observability
 
 import (
+	"errors"
 	"net/url"
 	"strings"
 
 	"github.com/prefeitura-rio/app-rmi/internal/logging"
 	"github.com/prefeitura-rio/app-rmi/internal/pii"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 // Logger returns the global safe logger instance
@@ -196,6 +199,105 @@ func PathField(path string) zap.Field {
 // (use instead of zap.String("query", c.Request.URL.RawQuery)).
 func QueryField(rawQuery string) zap.Field {
 	return zap.String("query", MaskQuery(rawQuery))
+}
+
+// MongoDuplicateKeyError is a MongoDB duplicate key error (E11000) without the text of the driver.
+//
+// The server puts the values of the violated unique index in that text, and for the collections of
+// this API they are the CPF or the phone number of a citizen (e.g. `dup key: { cpf: "...",
+// phone_number: "..." }`), plus the database and the collection. Error() carries only the code and
+// the name of the index. Unwrap returns the original error, so mongo.IsDuplicateKeyError and
+// errors.As keep working for control flow; never format the original error into a log, a span or a
+// response.
+type MongoDuplicateKeyError struct {
+	// Code is the MongoDB server error code, 11000.
+	Code int
+	// Index is the name of the violated unique index, empty when the driver text does not carry it.
+	Index string
+
+	message string
+	cause   error
+}
+
+// Error returns the text without the key values, the database and the collection.
+func (e *MongoDuplicateKeyError) Error() string { return e.message }
+
+// Unwrap returns the error of the driver. Only use it to decide what to do, never to describe the failure.
+func (e *MongoDuplicateKeyError) Unwrap() error { return e.cause }
+
+// SafeMongoError returns err without the key values of a MongoDB duplicate key error (E11000), keeping
+// the context the callers added around it ("failed to create verification record: ..."). Every
+// other error is returned as it is, and nil stays nil. Use it for any write error of a collection
+// with a unique index on a CPF or phone number before it goes to a log, a span, a job field or a
+// response:
+//
+//	err = observability.SafeMongoError(err)
+//
+// The result still satisfies mongo.IsDuplicateKeyError and errors.As(err, *mongo.WriteException).
+func SafeMongoError(err error) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	parsed, hasValues := pii.ParseDuplicateKey(text)
+
+	var already *MongoDuplicateKeyError
+	if errors.As(err, &already) && !hasValues {
+		return err
+	}
+	if !hasValues && !mongo.IsDuplicateKeyError(err) {
+		return err
+	}
+
+	dup := &MongoDuplicateKeyError{
+		Code:  pii.DuplicateKeyCode,
+		Index: parsed.Index,
+		cause: err,
+	}
+	if hasValues {
+		dup.message = parsed.Message
+	} else {
+		// The driver says duplicate key but the text has no "dup key:" part to cut at: its format is
+		// unknown, so none of it is trusted.
+		dup.message = pii.DuplicateKeyDescription("")
+	}
+	return dup
+}
+
+// MongoErrorField returns the zap field for the error of a MongoDB operation (use it instead of
+// zap.Error(err)). A duplicate key error (E11000) is logged through SafeMongoError, so the log has
+// the text without the key values plus the code and the index name as separate fields:
+//
+//	error=write exception: write errors: [duplicate key error (code 11000, index cpf_1_phone_number_1)]
+//	mongo_error_code=11000 mongo_index=cpf_1_phone_number_1
+//
+// Any other error is logged as zap.Error does. A nil error adds no field.
+func MongoErrorField(err error) zap.Field {
+	if err == nil {
+		return zap.Skip()
+	}
+	safe := SafeMongoError(err)
+	var dup *MongoDuplicateKeyError
+	if !errors.As(safe, &dup) {
+		return zap.Error(safe)
+	}
+	return zap.Inline(mongoDuplicateKeyLog{text: safe.Error(), code: dup.Code, index: dup.Index})
+}
+
+// mongoDuplicateKeyLog writes the fields of MongoErrorField for a duplicate key error.
+type mongoDuplicateKeyLog struct {
+	text  string
+	code  int
+	index string
+}
+
+func (l mongoDuplicateKeyLog) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	enc.AddString("error", l.text)
+	enc.AddInt("mongo_error_code", l.code)
+	if l.index != "" {
+		enc.AddString("mongo_index", l.index)
+	}
+	return nil
 }
 
 // MaskSensitiveData masks sensitive data in a map
