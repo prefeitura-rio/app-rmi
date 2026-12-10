@@ -271,6 +271,20 @@ func realDuplicateKeyError(t *testing.T, cpf string) error {
 	return err
 }
 
+// assertRealDuplicateKeyRewritten checks the error of a DLQ item rewritten from the text a real
+// MongoDB returned. The wording between the driver's "write errors: [" and the server message
+// depends on the server version (newer ones add "Plan executor error during update :: caused by ::"
+// and pii.RedactDuplicateKey keeps it), so the text is checked by what must hold on every version:
+// the caller and driver prefix stay, the key values and the server message are gone, and the code
+// and the index name are the last thing before the closing bracket.
+func assertRealDuplicateKeyRewritten(t *testing.T, got string) {
+	t.Helper()
+	assert.True(t, strings.HasPrefix(got, "failed to apply salesforce delta to self_declared: write exception: write errors: ["), got)
+	assert.True(t, strings.HasSuffix(got, "duplicate key error (code 11000, index cpf_1)]"), got)
+	assertNoDuplicateKeyValues(t, got)
+	assert.NotContains(t, got, "dlq_duplicate_key_sweep_test", "the collection of the server message is gone")
+}
+
 func TestRedactDLQItemError_RealMongoDuplicateKeyError(t *testing.T) {
 	err := realDuplicateKeyError(t, dlqDupKeyCPF)
 	oldError := fmt.Errorf("failed to apply salesforce delta to self_declared: %w", err).Error()
@@ -290,12 +304,9 @@ func TestRedactDLQItemError_RealMongoDuplicateKeyError(t *testing.T) {
 
 	var decoded DLQJob
 	require.NoError(t, json.Unmarshal([]byte(got), &decoded))
-	assert.Equal(t, "failed to apply salesforce delta to self_declared: write exception: write errors: [duplicate key error (code 11000, index cpf_1)]", decoded.Error)
+	assertRealDuplicateKeyRewritten(t, decoded.Error)
 	assert.NotContains(t, got, dlqDupKeyCPF)
 	assert.NotContains(t, got, "dup key")
-	assert.NotContains(t, got, "dlq_duplicate_key_sweep_test", "the collection of the server message is gone")
-	assert.Contains(t, decoded.Error, "code 11000")
-	assert.Contains(t, decoded.Error, "index cpf_1")
 
 	again, changedAgain := redactDLQItemError(got)
 	assert.False(t, changedAgain)
@@ -434,7 +445,7 @@ func TestSyncService_RedactDLQErrors_RewritesARealMongoDuplicateKeyItem(t *testi
 	assert.NotContains(t, items[0], "dup key")
 	var decoded DLQJob
 	require.NoError(t, json.Unmarshal([]byte(items[0]), &decoded))
-	assert.Equal(t, "failed to apply salesforce delta to self_declared: write exception: write errors: [duplicate key error (code 11000, index cpf_1)]", decoded.Error)
+	assertRealDuplicateKeyRewritten(t, decoded.Error)
 	assert.Equal(t, job.OriginalJob, decoded.OriginalJob)
 
 	again := svc.redactDLQErrors(ctx)
