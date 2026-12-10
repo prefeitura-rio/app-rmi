@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/prefeitura-rio/app-rmi/internal/pii"
 )
 
 // DEV-1031: before DEV-1030, SalesforceAPIError.Error() carried the whole response body of the
@@ -28,6 +30,14 @@ import (
 // parse "<request URL>": <reason>`. The URL has the CPF of the citizen in its path
 // (/api/private/cidadao/{cpf}, .../anonimizar, .../exportar, .../consentimento), so the same
 // sweep rewrites those items to the text the client produces since DEV-1035, without the URL.
+//
+// DEV-1067: before DEV-1058, the error of a write to a collection with a unique index on a CPF or
+// phone (the upsert of salesforce_sync into self_declared, `cpf_1`; user_config, citizens, the
+// phone verification) kept the text of the MongoDB duplicate key error (E11000), and the server
+// always puts the values of the violated index in it (`dup key: { cpf: "<CPF>" }`, plus the
+// database and the collection). The sweep rewrites those items too, with pii.RedactDuplicateKey:
+// everything after the first `dup key:` is cut, what stays is the text before the server message,
+// the code (11000) and the name of the index.
 
 const (
 	// dlqErrorSweepPageSize is how many DLQ items one LRANGE reads.
@@ -142,6 +152,25 @@ func redactSalesforceError(text string) (string, bool) {
 	text, bodyChanged := redactSalesforceResponseBody(text)
 	text, urlChanged := redactSalesforceRequestURL(text)
 	return text, bodyChanged || urlChanged
+}
+
+// redactMongoDuplicateKey returns text without the key values of the MongoDB duplicate key error
+// (E11000) that versions before DEV-1058 left in the error, and whether it changed anything. The
+// values are not escaped in the server message, so pii.RedactDuplicateKey cuts everything after the
+// first "dup key:" and never parses it; what is left holds no "dup key:", so applying it again
+// changes nothing. Text without that marker (including every Salesforce form) comes back unchanged.
+func redactMongoDuplicateKey(text string) (string, bool) {
+	redacted := pii.RedactDuplicateKey(text)
+	return redacted, redacted != text
+}
+
+// redactDLQErrorText returns the text of a DLQ item error without any personal data the versions
+// before DEV-1030, DEV-1035 and DEV-1058 wrote there: the Salesforce response body, the Salesforce
+// request URL and the key values of a MongoDB duplicate key error. It is idempotent.
+func redactDLQErrorText(text string) (string, bool) {
+	text, salesforceChanged := redactSalesforceError(text)
+	text, mongoChanged := redactMongoDuplicateKey(text)
+	return text, salesforceChanged || mongoChanged
 }
 
 // redactSalesforceRequestURL rewrites the errors of a Salesforce request that failed before a
@@ -278,7 +307,7 @@ func redactDLQItemError(item string) (string, bool) {
 		if err := json.Unmarshal(raw, &text); err != nil {
 			return item, false
 		}
-		redacted, changed := redactSalesforceError(text)
+		redacted, changed := redactDLQErrorText(text)
 		if !changed {
 			return item, false
 		}
@@ -354,10 +383,10 @@ func (s *SyncService) startDLQErrorRedaction() {
 }
 
 // redactDLQErrors rewrites the "error" field of the DLQ items that still hold a Salesforce
-// response body (DEV-1031) or the URL of a Salesforce request (DEV-1042), in every DLQ of the
-// sync queues. It is idempotent and safe to run
-// from several pods at once (each replacement is a compare-and-set), so every worker start runs
-// it. A failure on one DLQ is logged and does not stop the others.
+// response body (DEV-1031), the URL of a Salesforce request (DEV-1042) or the key values of a
+// MongoDB duplicate key error (DEV-1067), in every DLQ of the sync queues. It is idempotent and
+// safe to run from several pods at once (each replacement is a compare-and-set), so every worker
+// start runs it. A failure on one DLQ is logged and does not stop the others.
 func (s *SyncService) redactDLQErrors(ctx context.Context) dlqErrorSweepStats {
 	start := time.Now()
 	var total dlqErrorSweepStats
