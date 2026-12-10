@@ -2,9 +2,16 @@ package utils
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/prefeitura-rio/app-rmi/internal/config"
+	"github.com/prefeitura-rio/app-rmi/internal/logging"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestValidatePhoneNumber(t *testing.T) {
@@ -275,18 +282,107 @@ func TestMessageRequest_Structure(t *testing.T) {
 	}
 }
 
-func TestErrorResponse_Structure(t *testing.T) {
-	errResp := errorResponse{
-		StatusCode: 400,
-		Message:    "Bad Request",
+// An error response of the HSM send API may repeat the phone number of the citizen and the OTP of
+// the request in its free-text `message`: the log of a failed send carries the status, the size and
+// the names of the fields, never a value from the body, and the error carries the status only.
+func TestLogWhatsAppMessageFailure_NeverLogsResponseBody(t *testing.T) {
+	const (
+		fakeEmail = "maria.fake.teste@example.com"
+		fakePhone = "5521900001111"
+		fakeOTP   = "987654"
+	)
+	tests := []struct {
+		name       string
+		status     int
+		header     http.Header
+		body       string
+		wantFields map[string]interface{}
+	}{
+		{
+			name:   "envelope with a message that echoes recipient, otp and e-mail",
+			status: http.StatusBadRequest,
+			header: http.Header{"X-Request-Id": []string{"wetalkie-req-1"}},
+			body:   `{"statusCode":400,"message":"invalid destination ` + fakePhone + ` code ` + fakeOTP + ` ` + fakeEmail + `"}`,
+			wantFields: map[string]interface{}{
+				"status_code":          int64(http.StatusBadRequest),
+				"response_error_code":  "",
+				"correlation_id":       "wetalkie-req-1",
+				"response_body_fields": []interface{}{"message", "statusCode"},
+			},
+		},
+		{
+			name:   "validation envelope with a list of messages and an error code",
+			status: http.StatusUnprocessableEntity,
+			header: http.Header{"X-Correlation-Id": []string{"corr-9"}},
+			body: `{"statusCode":422,"code":"INVALID_DESTINATION","error":"Unprocessable Entity",` +
+				`"message":["to ` + fakePhone + ` is not a whatsapp number","COD ` + fakeOTP + `"]}`,
+			wantFields: map[string]interface{}{
+				"status_code":          int64(http.StatusUnprocessableEntity),
+				"response_error_code":  "INVALID_DESTINATION",
+				"correlation_id":       "corr-9",
+				"response_body_fields": []interface{}{"code", "error", "message", "statusCode"},
+			},
+		},
+		{
+			name:   "free-text code is not kept",
+			status: http.StatusBadRequest,
+			header: http.Header{},
+			body:   `{"code":"` + fakePhone + ` rejected","message":"` + fakeOTP + `"}`,
+			wantFields: map[string]interface{}{
+				"status_code":         int64(http.StatusBadRequest),
+				"response_error_code": "",
+				"correlation_id":      "",
+			},
+		},
+		{
+			name:   "gateway error as html",
+			status: http.StatusBadGateway,
+			header: http.Header{},
+			body:   "<html>" + fakePhone + " " + fakeOTP + "</html>",
+			wantFields: map[string]interface{}{
+				"status_code":         int64(http.StatusBadGateway),
+				"response_error_code": "",
+				"correlation_id":      "",
+			},
+		},
+		{
+			name:   "empty body",
+			status: http.StatusServiceUnavailable,
+			header: http.Header{},
+			body:   "",
+			wantFields: map[string]interface{}{
+				"status_code":         int64(http.StatusServiceUnavailable),
+				"response_error_code": "",
+				"correlation_id":      "",
+			},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zap.ErrorLevel)
+			logger := logging.NewSafeLogger(zap.New(core)).With(zap.String("hsm_id", "test_hsm"))
 
-	if errResp.StatusCode != 400 {
-		t.Errorf("errorResponse StatusCode = %v, want 400", errResp.StatusCode)
-	}
+			err := logWhatsAppMessageFailure(logger, tt.status, tt.header, []byte(tt.body))
 
-	if errResp.Message != "Bad Request" {
-		t.Errorf("errorResponse Message = %v, want Bad Request", errResp.Message)
+			require.Error(t, err)
+			assert.Equal(t, fmt.Sprintf("message request failed with status: %d", tt.status), err.Error())
+
+			entries := logs.All()
+			require.Len(t, entries, 1)
+			assert.Equal(t, "message request failed", entries[0].Message)
+			fields := entries[0].ContextMap()
+			assert.Equal(t, int64(len(tt.body)), fields["response_body_bytes"])
+			for key, want := range tt.wantFields {
+				assert.Equal(t, want, fields[key], key)
+			}
+			assert.NotContains(t, fields, "error_message", "the free-text message of the provider must not be logged")
+			assert.NotContains(t, fields, "response_body", "the raw body must not be logged")
+
+			rendered := fmt.Sprint(fields, err)
+			for _, secret := range []string{fakeEmail, fakePhone, fakeOTP, "invalid destination", "rejected", "whatsapp number"} {
+				assert.NotContains(t, rendered, secret)
+			}
+		})
 	}
 }
 
