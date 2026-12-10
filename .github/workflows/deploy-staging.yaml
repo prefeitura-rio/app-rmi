@@ -5,12 +5,28 @@ on:
     branches:
       - main
 
+# Um deploy de staging por vez: todos os runs promovem, abortam e esperam o mesmo
+# Rollout rmi, e dois em paralelo podem promover o preview do outro ou abortar o
+# Rollout que o outro está promovendo. Nunca cancela o run em andamento; o GitHub
+# mantém um só pendente (um push novo substitui o pendente), e o commit pulado
+# entra no diff do seguinte porque scripts/deploy-staging-check.sh compara com o
+# último deploy bem-sucedido, não com o push anterior.
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
 jobs:
   deploy-and-test:
     runs-on: ubuntu-latest
+    # O padrão do GitHub é 6 h: um run travado seguraria a fila de deploys de
+    # staging. Um run normal leva de 3 a 10 min; os passos com limite próprio
+    # (espera do Argo CD e do preview de 15 ou 20 min, E2E de 15 min, promote de
+    # 5 min) somam 35 min no pior caso, mais build e instalações: cabem em 60 min.
+    timeout-minutes: 60
     environment: staging
     permissions:
       contents: write
+      actions: read
       packages: write
       pull-requests: write
       id-token: write
@@ -26,22 +42,20 @@ jobs:
       # template do Rollout mudou, o Rollout blue-green cria um ReplicaSet de
       # preview e pausa em BlueGreenPause (autoPromotionEnabled: false) até alguém
       # promover. Os passos "(k8s only)" abaixo esperam esse preview e o promovem.
+      #
+      # Compara com o último commit implantado com sucesso em staging (o do último
+      # run em que o passo "Promote to Stable" terminou), não com o push anterior:
+      # um deploy que falhou antes de promover não some no push seguinte só de
+      # k8s/ (ver scripts/deploy-staging-check.sh). Quem renomear o passo
+      # "Promote to Stable" muda DEPLOY_STEP junto.
       - name: Check if k8s-only changes
         id: check-k8s-only
-        run: |
-          # Get list of changed files
-          CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }})
-
-          # Check if only k8s/ files were changed
-          NON_K8S_FILES=$(echo "$CHANGED_FILES" | grep -v "^k8s/" || true)
-
-          if [ -z "$NON_K8S_FILES" ] && [ -n "$CHANGED_FILES" ]; then
-            echo "k8s_only=true" >> $GITHUB_OUTPUT
-            echo "Only k8s/ files changed, skipping build and E2E (the preview, if any, is still checked and promoted)"
-          else
-            echo "k8s_only=false" >> $GITHUB_OUTPUT
-            echo "Non-k8s files changed, proceeding with build and tests"
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          DEPLOY_EXCLUDE_RUN_ID: ${{ github.run_id }}
+          DEPLOY_STEP: Promote to Stable
+        run: ./scripts/deploy-staging-check.sh
 
       - name: Set up Go
         if: steps.check-k8s-only.outputs.k8s_only != 'true'
