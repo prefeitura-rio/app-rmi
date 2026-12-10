@@ -14,6 +14,7 @@ import (
 	"github.com/prefeitura-rio/app-rmi/internal/config"
 	"github.com/prefeitura-rio/app-rmi/internal/logging"
 	"github.com/prefeitura-rio/app-rmi/internal/observability"
+	"github.com/prefeitura-rio/app-rmi/internal/pii"
 	"github.com/prefeitura-rio/app-rmi/internal/utils/httpclient"
 	"go.uber.org/zap"
 )
@@ -38,11 +39,6 @@ type messageRequest struct {
 	CostCenterID int           `json:"costCenterId"`
 	CampaignName string        `json:"campaignName"`
 	Destinations []destination `json:"destinations"`
-}
-
-type errorResponse struct {
-	StatusCode int    `json:"statusCode"`
-	Message    string `json:"message"`
 }
 
 var phoneRegex = regexp.MustCompile(`^[0-9]{10,15}$`)
@@ -213,17 +209,26 @@ func SendWhatsAppMessage(ctx context.Context, phones []string, hsmID string, var
 	}
 
 	if resp.StatusCode != http.StatusCreated {
-		var errResp errorResponse
-		if err := json.Unmarshal(body, &errResp); err == nil && errResp.Message != "" {
-			logger.Error("message request failed",
-				zap.Int("status_code", resp.StatusCode),
-				zap.String("error_message", errResp.Message))
-			return fmt.Errorf("message request failed: %s", errResp.Message)
-		}
-		logger.Error("message request failed",
-			zap.Int("status_code", resp.StatusCode))
-		return fmt.Errorf("message request failed with status: %d", resp.StatusCode)
+		return logWhatsAppMessageFailure(logger, resp.StatusCode, resp.Header, body)
 	}
 
 	return nil
+}
+
+// logWhatsAppMessageFailure logs a non-201 answer of the HSM send API and returns its error.
+//
+// The request carried the phone number of the citizen and the OTP, and the provider answers an error
+// with a free-text `message` that may repeat them, so neither the body nor that message is logged or
+// put in the error (which reaches `failed to send WhatsApp message`, `failed to create phone
+// verification` and the 500 of the API): only the status, the size of the body, the names of its
+// top-level keys, the error code (when it looks like an identifier) and the correlation id.
+func logWhatsAppMessageFailure(logger *logging.SafeLogger, status int, header http.Header, body []byte) error {
+	summary := pii.SummarizeResponse(header, body)
+	logger.Error("message request failed",
+		zap.Int("status_code", status),
+		zap.Int("response_body_bytes", summary.BodyBytes),
+		zap.Strings("response_body_fields", summary.BodyKeys),
+		zap.String("response_error_code", summary.Code),
+		zap.String("correlation_id", summary.CorrelationID))
+	return fmt.Errorf("message request failed with status: %d", status)
 }
