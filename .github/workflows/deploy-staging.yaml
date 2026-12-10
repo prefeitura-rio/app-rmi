@@ -248,7 +248,12 @@ jobs:
           echo "PORT_FORWARD_PID=$PORT_FORWARD_PID" >> $GITHUB_ENV
 
           # Wait for port-forward to answer, and make sure the preview runs the build of this push
-          echo "Waiting for port-forward to be ready (expected version: $SHORT_HASH)..."
+          # (SHORT_HASH is only set when the run built an image)
+          if [ -n "$SHORT_HASH" ]; then
+            echo "Waiting for port-forward to be ready (expected version: $SHORT_HASH)..."
+          else
+            echo "Waiting for port-forward to be ready (no image built in this run: version not checked)..."
+          fi
           for i in {1..30}; do
             if ! kill -0 "$PORT_FORWARD_PID" 2>/dev/null; then
               echo "❌ kubectl port-forward exited before the preview answered (see its error above)"
@@ -257,7 +262,7 @@ jobs:
 
             PREVIEW_VERSION=$(curl -s --max-time 5 http://localhost:8080/v1/health | jq -r '.version // empty' 2>/dev/null || true)
             if [ -n "$PREVIEW_VERSION" ]; then
-              if [ "$PREVIEW_VERSION" != "$SHORT_HASH" ]; then
+              if [ -n "$SHORT_HASH" ] && [ "$PREVIEW_VERSION" != "$SHORT_HASH" ]; then
                 echo "❌ The preview reports version '$PREVIEW_VERSION', expected '$SHORT_HASH' (the build of this push)"
                 kill $PORT_FORWARD_PID 2>/dev/null || true
                 exit 1
