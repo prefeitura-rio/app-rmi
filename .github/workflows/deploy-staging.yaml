@@ -317,7 +317,7 @@ jobs:
       - name: Rollback on Failure
         if: steps.check-k8s-only.outputs.k8s_only != 'true' && failure()
         run: |
-          echo "❌ Tests failed! Aborting rollout..."
+          echo "❌ Deployment failed! Aborting rollout..."
 
           # Abort the rollout (keeps stable service unchanged)
           kubectl argo rollouts abort rmi -n rmi
