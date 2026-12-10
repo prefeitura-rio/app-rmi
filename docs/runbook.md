@@ -158,7 +158,7 @@ As regras mínimas de produção ficam versionadas em `internal/observability/al
 - Falha de E2E já aborta sozinha (o ativo não muda).
 - Para tirar de staging algo que passou: reverta o commit na `main` por PR; o push dispara `deploy-staging.yaml` com a imagem do revert. Comandos de ponta a ponta na [seção 8.1](#81-rollback-em-staging).
 
-**Mudança só em `k8s/`** (o deploy de staging pula o build quando só `k8s/` mudou): reverta o commit por PR; o Argo CD aplica o estado anterior.
+**Mudança só em `k8s/`** (o deploy de staging pula o build quando só `k8s/` mudou, mas não pula a promoção): reverta o commit por PR; o push do revert também espera o Argo CD, o preview e a promoção (seção 5), e o Argo CD aplica o estado anterior.
 
 ### 4.2 Filas e DLQ do sync worker
 
@@ -228,6 +228,7 @@ O RMI não tem credencial própria no Salesforce: todas as chamadas usam o **JWT
 ## 5. Deploy, em resumo
 
 - **Staging**: todo push na `main` roda `deploy-staging.yaml`: build da imagem `:<sha>`, troca do override do Application, preview blue-green (`rmi-preview`), E2E contra o preview, `kubectl argo rollouts promote` se passou e `abort` se falhou.
+  - **Push só de `k8s/`**: pula o build, o override e o E2E (a imagem não muda), mas não a promoção. O passo `Wait for ArgoCD sync and blue-green preview (k8s only)` pede um refresh ao Argo CD, espera o `Synced` numa revisão que contém o push e espera o Rollout observar a geração nova. Se o pod template mudou (env, recursos, probes, anotações), o Rollout cria o preview e pausa em `BlueGreenPause`: o workflow confere `GET /v1/health` do preview (`status: true`), promove (`Promote to Stable`) e espera o Rollout `Healthy`; se o preview não pausa em 10 min, aborta o Rollout e falha o run; se a imagem dele não é a do ReplicaSet estável (um deploy com build em andamento, ou que parou antes de promover), falha o run sem promover nem abortar. Se só réplicas ou KEDA mudaram, o pod template é o mesmo (`currentPodHash` = `stableRS`): não há preview, o run só confirma o Rollout `Healthy` e não notifica o Discord.
 - **Produção**: publicar uma GitHub Release roda `release.yaml`: build da tag, troca do override, canário 10% → 20% → 40% → 60% → 80% com pausas e a análise `rmi-success-rate` a partir do segundo passo; `Healthy` encerra.
 
 ## 6. Comandos de leitura úteis
