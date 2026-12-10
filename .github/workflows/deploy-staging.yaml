@@ -134,8 +134,12 @@ jobs:
           echo "✅ ArgoCD Application updated with new image override"
 
       - name: Wait for ArgoCD sync and blue-green preview
+        id: wait-preview
         if: steps.check-k8s-only.outputs.k8s_only != 'true'
-        timeout-minutes: 10
+        timeout-minutes: 15
+        env:
+          # How long the preview ReplicaSet has to get a Ready pod after the Rollout runs the new image
+          PREVIEW_WAIT_SECONDS: "300"
         run: |
           echo "Waiting for ArgoCD to sync and create blue-green preview..."
           echo "Expected image: $IMAGE_NAME:$COMMIT_HASH@$DIGEST"
@@ -169,28 +173,72 @@ jobs:
             sleep 5
           done
 
-          # Wait for Argo Rollouts to create the preview pod and reach Running state
-          echo "Waiting for blue-green preview pod to reach Running state..."
-          for i in {1..60}; do
-            PREVIEW_POD=$(kubectl get pods -n rmi -l app=rmi --field-selector=status.phase=Running \
-              -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
-            if [ -n "$PREVIEW_POD" ]; then
-              echo "Preview pod $PREVIEW_POD is Running"
-              break
+          # Wait for a Ready pod of the preview ReplicaSet. The label app=rmi also
+          # matches the pods of the stable ReplicaSet, so the preview pod is picked by
+          # the pod template hash of the new ReplicaSet (status.currentPodHash of the
+          # Rollout, label rollouts-pod-template-hash of its pods).
+          echo "Waiting for a Ready pod of the blue-green preview ReplicaSet..."
+          EXPECTED_IMAGE="$IMAGE_NAME:$COMMIT_HASH@$DIGEST"
+
+          check_preview_pod() {
+            PREVIEW_HASH=$(kubectl get rollout rmi -n rmi -o jsonpath='{.status.currentPodHash}' 2>/dev/null || true)
+            STABLE_HASH=$(kubectl get rollout rmi -n rmi -o jsonpath='{.status.stableRS}' 2>/dev/null || true)
+            if [ -z "$PREVIEW_HASH" ]; then
+              PREVIEW_STATE="the Rollout has no currentPodHash yet"
+              return 1
             fi
-            if [ $i -eq 60 ]; then
-              echo "Timeout waiting for preview pod to reach Running state"
-              kubectl get pods -n rmi -l app=rmi
+
+            # currentPodHash only describes the new spec after the controller saw it:
+            # the ReplicaSet of that hash has to run the image of this push
+            RS_IMAGE=$(kubectl get replicaset -n rmi -l "app=rmi,rollouts-pod-template-hash=$PREVIEW_HASH" \
+              -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null || true)
+            if [ "$RS_IMAGE" != "$EXPECTED_IMAGE" ]; then
+              PREVIEW_STATE="Rollout currentPodHash $PREVIEW_HASH is not the new revision yet: its ReplicaSet does not run the expected image (stable ReplicaSet: ${STABLE_HASH:-none})"
+              return 1
+            fi
+
+            # kubectl port-forward service/rmi-preview resolves its pod through the Service selector
+            SERVICE_HASH=$(kubectl get service rmi-preview -n rmi -o json 2>/dev/null \
+              | jq -r '.spec.selector["rollouts-pod-template-hash"] // empty' 2>/dev/null || true)
+            if [ "$SERVICE_HASH" != "$PREVIEW_HASH" ]; then
+              PREVIEW_STATE="Service rmi-preview selects hash '${SERVICE_HASH:-none}', not the preview ReplicaSet $PREVIEW_HASH"
+              return 1
+            fi
+
+            PREVIEW_POD=$(kubectl get pods -n rmi -l "app=rmi,rollouts-pod-template-hash=$PREVIEW_HASH" -o json 2>/dev/null \
+              | jq -r '[.items[]
+                  | select(.metadata.deletionTimestamp == null)
+                  | select(.status.phase == "Running")
+                  | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+                  | .metadata.name][0] // empty' 2>/dev/null || true)
+            if [ -z "$PREVIEW_POD" ]; then
+              PREVIEW_STATE="no Ready pod of the preview ReplicaSet $PREVIEW_HASH yet"
+              return 1
+            fi
+            return 0
+          }
+
+          PREVIEW_DEADLINE=$((SECONDS + PREVIEW_WAIT_SECONDS))
+          ATTEMPT=0
+          until check_preview_pod; do
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ "$SECONDS" -ge "$PREVIEW_DEADLINE" ]; then
+              echo "❌ Timeout after ${PREVIEW_WAIT_SECONDS}s waiting for a Ready pod of the preview ReplicaSet: $PREVIEW_STATE"
+              kubectl get pods -n rmi -l app=rmi -L rollouts-pod-template-hash || true
+              kubectl get service rmi-preview -n rmi -o wide || true
+              kubectl argo rollouts get rollout rmi -n rmi || true
               exit 1
             fi
-            echo "Attempt $i/60: No Running preview pod yet, waiting 3s..."
+            echo "Attempt $ATTEMPT: $PREVIEW_STATE, waiting 3s..."
             sleep 3
           done
+          echo "Preview pod $PREVIEW_POD is Ready (preview ReplicaSet hash: $PREVIEW_HASH, stable ReplicaSet hash: ${STABLE_HASH:-none})"
 
           # Check rollout status
           kubectl argo rollouts get rollout rmi -n rmi
 
       - name: Set up port forward to preview service
+        id: port-forward
         if: steps.check-k8s-only.outputs.k8s_only != 'true'
         run: |
           echo "Setting up port forward to preview service..."
@@ -199,15 +247,27 @@ jobs:
           PORT_FORWARD_PID=$!
           echo "PORT_FORWARD_PID=$PORT_FORWARD_PID" >> $GITHUB_ENV
 
-          # Wait for port-forward to be ready
-          echo "Waiting for port-forward to be ready..."
+          # Wait for port-forward to answer, and make sure the preview runs the build of this push
+          echo "Waiting for port-forward to be ready (expected version: $SHORT_HASH)..."
           for i in {1..30}; do
-            if curl -s http://localhost:8080/v1/health > /dev/null 2>&1; then
-              echo "Port-forward is ready!"
+            if ! kill -0 "$PORT_FORWARD_PID" 2>/dev/null; then
+              echo "❌ kubectl port-forward exited before the preview answered (see its error above)"
+              exit 1
+            fi
+
+            PREVIEW_VERSION=$(curl -s --max-time 5 http://localhost:8080/v1/health | jq -r '.version // empty' 2>/dev/null || true)
+            if [ -n "$PREVIEW_VERSION" ]; then
+              if [ "$PREVIEW_VERSION" != "$SHORT_HASH" ]; then
+                echo "❌ The preview reports version '$PREVIEW_VERSION', expected '$SHORT_HASH' (the build of this push)"
+                kill $PORT_FORWARD_PID 2>/dev/null || true
+                exit 1
+              fi
+              echo "Port-forward is ready! The preview runs version $PREVIEW_VERSION"
               break
             fi
+
             if [ $i -eq 30 ]; then
-              echo "Port-forward failed to become ready"
+              echo "❌ Port-forward failed to become ready"
               kill $PORT_FORWARD_PID 2>/dev/null || true
               exit 1
             fi
@@ -216,6 +276,7 @@ jobs:
           done
 
       - name: Run E2E Tests Against Preview
+        id: e2e
         if: steps.check-k8s-only.outputs.k8s_only != 'true'
         env:
           TEST_BASE_URL: "http://localhost:8080/v1"
@@ -237,6 +298,7 @@ jobs:
           kill $PORT_FORWARD_PID 2>/dev/null || true
 
       - name: Promote to Stable
+        id: promote
         if: steps.check-k8s-only.outputs.k8s_only != 'true' && success()
         run: |
           echo "✅ Tests passed! Promoting to stable..."
@@ -258,6 +320,29 @@ jobs:
           echo "Rollout aborted. Preview discarded. Stable service unchanged."
           exit 1
 
+      - name: Determine failure reason
+        if: always() && steps.check-k8s-only.outputs.k8s_only != 'true'
+        env:
+          WAIT_PREVIEW_OUTCOME: ${{ steps.wait-preview.outcome }}
+          PORT_FORWARD_OUTCOME: ${{ steps.port-forward.outcome }}
+          E2E_OUTCOME: ${{ steps.e2e.outcome }}
+          PROMOTE_OUTCOME: ${{ steps.promote.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          # Say which stage failed: a failure before the E2E tests must not be reported as an E2E failure
+          if [ "$E2E_OUTCOME" = "failure" ]; then
+            FAILURE_REASON="E2E tests failed"
+          elif [ "$PORT_FORWARD_OUTCOME" = "failure" ]; then
+            FAILURE_REASON="Preview check failed: port-forward or version mismatch (the E2E tests did not run)"
+          elif [ "$WAIT_PREVIEW_OUTCOME" = "failure" ]; then
+            FAILURE_REASON="Preview did not become ready (the E2E tests did not run)"
+          elif [ "$PROMOTE_OUTCOME" = "failure" ]; then
+            FAILURE_REASON="Promotion to stable failed (the E2E tests passed)"
+          else
+            FAILURE_REASON="Deployment did not finish, job status: $JOB_STATUS (the E2E tests did not complete)"
+          fi
+          echo "FAILURE_REASON=$FAILURE_REASON" >> $GITHUB_ENV
+
       - name: Create deployment summary
         if: always() && steps.check-k8s-only.outputs.k8s_only != 'true'
         run: |
@@ -274,7 +359,7 @@ jobs:
             echo "- Blue-green rollout complete" >> $GITHUB_STEP_SUMMARY
           else
             echo "### ❌ Deployment Failed" >> $GITHUB_STEP_SUMMARY
-            echo "- E2E tests failed" >> $GITHUB_STEP_SUMMARY
+            echo "- $FAILURE_REASON" >> $GITHUB_STEP_SUMMARY
             echo "- Rollout aborted" >> $GITHUB_STEP_SUMMARY
             echo "- Active service unchanged" >> $GITHUB_STEP_SUMMARY
           fi
@@ -295,7 +380,7 @@ jobs:
 
             ${status === '✅' ?
               '- Preview tests passed\n- Promoted to active\n- Blue-green rollout complete' :
-              '- E2E tests failed\n- Rollout aborted\n- Active unchanged'}
+              '- ${{ env.FAILURE_REASON }}\n- Rollout aborted\n- Active unchanged'}
             `;
 
             await github.rest.issues.createComment({
@@ -330,7 +415,7 @@ jobs:
             STATUS_EMOJI="❌"
             STATUS_TEXT="Failed"
             COLOR="15158332"  # Red
-            DESCRIPTION="E2E tests failed. Rollout aborted. Active service unchanged."
+            DESCRIPTION="${FAILURE_REASON}. Rollout aborted. Active service unchanged."
           fi
 
           # Create Discord embed
