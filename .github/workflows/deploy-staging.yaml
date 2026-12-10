@@ -21,6 +21,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      # k8s_only=true pula só o build, o override de imagem do ArgoCD e o E2E (a
+      # imagem não muda). Não pula a promoção: o ArgoCD aplica k8s/ e, se o pod
+      # template do Rollout mudou, o Rollout blue-green cria um ReplicaSet de
+      # preview e pausa em BlueGreenPause (autoPromotionEnabled: false) até alguém
+      # promover. Os passos "(k8s only)" abaixo esperam esse preview e o promovem.
       - name: Check if k8s-only changes
         id: check-k8s-only
         run: |
@@ -32,7 +37,7 @@ jobs:
 
           if [ -z "$NON_K8S_FILES" ] && [ -n "$CHANGED_FILES" ]; then
             echo "k8s_only=true" >> $GITHUB_OUTPUT
-            echo "Only k8s/ files changed, skipping build and tests"
+            echo "Only k8s/ files changed, skipping build and E2E (the preview, if any, is still checked and promoted)"
           else
             echo "k8s_only=false" >> $GITHUB_OUTPUT
             echo "Non-k8s files changed, proceeding with build and tests"
@@ -64,7 +69,6 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u $GITHUB_ACTOR --password-stdin
 
       - name: Extract metadata for Docker
-        if: steps.check-k8s-only.outputs.k8s_only != 'true'
         id: meta
         run: |
           COMMIT_HASH=${{ github.sha }}
@@ -237,9 +241,119 @@ jobs:
           # Check rollout status
           kubectl argo rollouts get rollout rmi -n rmi
 
+      - name: Wait for ArgoCD sync and blue-green preview (k8s only)
+        id: k8s-preview
+        if: steps.check-k8s-only.outputs.k8s_only == 'true'
+        timeout-minutes: 20
+        run: |
+          echo "Build skipped: waiting for ArgoCD to apply the manifests of $GITHUB_SHA..."
+          kubectl annotate application rmi -n argocd \
+            argocd.argoproj.io/refresh=hard --overwrite
+
+          for i in {1..60}; do
+            REVISION=$(kubectl get application rmi -n argocd \
+              -o jsonpath='{.status.sync.revision}' 2>/dev/null || echo "")
+            SYNC_STATUS=$(kubectl get application rmi -n argocd \
+              -o jsonpath='{.status.sync.status}' 2>/dev/null || echo "")
+
+            echo "Attempt $i/60: ArgoCD Revision=$REVISION, Sync=$SYNC_STATUS"
+
+            # The synced revision may be a later push that contains this one.
+            if [[ "$SYNC_STATUS" == "Synced" && "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+              git cat-file -e "${REVISION}^{commit}" 2>/dev/null || git fetch --quiet origin main || true
+              if git merge-base --is-ancestor "$GITHUB_SHA" "$REVISION" 2>/dev/null; then
+                echo "✅ ArgoCD synced at $REVISION"
+                break
+              fi
+            fi
+
+            if [ "$i" -eq 60 ]; then
+              echo "❌ Timeout waiting for ArgoCD to sync $GITHUB_SHA"
+              kubectl get application rmi -n argocd -o yaml
+              exit 1
+            fi
+            sleep 5
+          done
+
+          # A Rollout only gets a preview when the pod template changed
+          # (env, resources, probes, annotations). Changes to replicas or KEDA
+          # leave currentPodHash equal to stableRS and there is nothing to promote.
+          echo "Waiting for the Rollout to observe the new generation..."
+          PREVIEW=""
+          for i in {1..120}; do
+            GENERATION=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.metadata.generation}' 2>/dev/null || echo "")
+            OBSERVED=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.status.observedGeneration}' 2>/dev/null || echo "")
+            CURRENT_HASH=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.status.currentPodHash}' 2>/dev/null || echo "")
+            STABLE_RS=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.status.stableRS}' 2>/dev/null || echo "")
+            PAUSE_REASONS=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.status.pauseConditions[*].reason}' 2>/dev/null || echo "")
+            ABORTED=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.status.abort}' 2>/dev/null || echo "")
+
+            echo "Attempt $i/120: generation=$GENERATION observed=$OBSERVED current=$CURRENT_HASH stable=$STABLE_RS pause=$PAUSE_REASONS abort=$ABORTED"
+
+            if [[ -n "$GENERATION" && "$GENERATION" == "$OBSERVED" && -n "$CURRENT_HASH" ]]; then
+              if [[ "$CURRENT_HASH" == "$STABLE_RS" ]]; then
+                echo "✅ Pod template unchanged: no preview to promote"
+                PREVIEW=false
+                break
+              fi
+              # BlueGreenPause only starts once the preview ReplicaSet is available.
+              if [[ " $PAUSE_REASONS " == *" BlueGreenPause "* ]]; then
+                echo "✅ Preview $CURRENT_HASH is available and paused in BlueGreenPause"
+                PREVIEW=true
+                break
+              fi
+            fi
+
+            if [ "$i" -eq 120 ]; then
+              echo "❌ Timeout waiting for the Rollout preview"
+              kubectl argo rollouts get rollout rmi -n rmi || true
+              if [[ -n "$CURRENT_HASH" && "$CURRENT_HASH" != "$STABLE_RS" ]]; then
+                kubectl argo rollouts abort rmi -n rmi || true
+              fi
+              exit 1
+            fi
+            sleep 5
+          done
+
+          kubectl argo rollouts get rollout rmi -n rmi
+
+          if [ "$PREVIEW" = "false" ]; then
+            echo "preview=false" >> "$GITHUB_OUTPUT"
+            kubectl argo rollouts status rmi -n rmi --timeout=5m
+            exit 0
+          fi
+
+          # Only k8s/ changed, so the preview must run the image that is already
+          # stable. A different image means a deploy with build is in flight or
+          # stopped before promotion, and its image never passed the E2E of this
+          # run. Fail without aborting: that preview belongs to the other run.
+          SPEC_IMAGE=$(kubectl get rollout rmi -n rmi \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')
+          STABLE_IMAGE=$(kubectl get replicaset "rmi-${STABLE_RS}" -n rmi \
+            -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "")
+          if [[ -z "$STABLE_IMAGE" ]]; then
+            echo "❌ Could not read the image of the stable ReplicaSet rmi-${STABLE_RS}; refusing to promote an unchecked image."
+            exit 1
+          fi
+          if [[ "$SPEC_IMAGE" != "$STABLE_IMAGE" ]]; then
+            echo "❌ The preview image ($SPEC_IMAGE) is not the stable image ($STABLE_IMAGE)."
+            echo "A deploy with a new image is in flight or did not reach promotion. Wait for it, push code or re-run it so the E2E tests cover the image before it is promoted."
+            exit 1
+          fi
+
+          echo "preview=true" >> "$GITHUB_OUTPUT"
+
       - name: Set up port forward to preview service
         id: port-forward
-        if: steps.check-k8s-only.outputs.k8s_only != 'true'
+        if: success() && (steps.check-k8s-only.outputs.k8s_only != 'true' || steps.k8s-preview.outputs.preview == 'true')
+        env:
+          K8S_ONLY: ${{ steps.check-k8s-only.outputs.k8s_only }}
         run: |
           echo "Setting up port forward to preview service..."
           # Start port-forward in background
@@ -247,10 +361,15 @@ jobs:
           PORT_FORWARD_PID=$!
           echo "PORT_FORWARD_PID=$PORT_FORWARD_PID" >> $GITHUB_ENV
 
-          # Wait for port-forward to answer, and make sure the preview runs the build of this push
-          # (SHORT_HASH is only set when the run built an image)
-          if [ -n "$SHORT_HASH" ]; then
-            echo "Waiting for port-forward to be ready (expected version: $SHORT_HASH)..."
+          # Wait for port-forward to answer, and make sure the preview runs the build of this push.
+          # A k8s-only run builds no image (the preview runs the image that is already stable, built
+          # by an earlier push), so SHORT_HASH is not the version of the preview there.
+          EXPECTED_VERSION=""
+          if [ "$K8S_ONLY" != "true" ]; then
+            EXPECTED_VERSION="$SHORT_HASH"
+          fi
+          if [ -n "$EXPECTED_VERSION" ]; then
+            echo "Waiting for port-forward to be ready (expected version: $EXPECTED_VERSION)..."
           else
             echo "Waiting for port-forward to be ready (no image built in this run: version not checked)..."
           fi
@@ -262,8 +381,8 @@ jobs:
 
             PREVIEW_VERSION=$(curl -s --max-time 5 http://localhost:8080/v1/health | jq -r '.version // empty' 2>/dev/null || true)
             if [ -n "$PREVIEW_VERSION" ]; then
-              if [ -n "$SHORT_HASH" ] && [ "$PREVIEW_VERSION" != "$SHORT_HASH" ]; then
-                echo "❌ The preview reports version '$PREVIEW_VERSION', expected '$SHORT_HASH' (the build of this push)"
+              if [ -n "$EXPECTED_VERSION" ] && [ "$PREVIEW_VERSION" != "$EXPECTED_VERSION" ]; then
+                echo "❌ The preview reports version '$PREVIEW_VERSION', expected '$EXPECTED_VERSION' (the build of this push)"
                 kill $PORT_FORWARD_PID 2>/dev/null || true
                 exit 1
               fi
@@ -296,15 +415,33 @@ jobs:
           echo "Running E2E tests against preview service via port-forward..."
           go test -v ./tests/e2e/... -timeout 15m
 
+      - name: Health check on preview (k8s only)
+        if: steps.check-k8s-only.outputs.k8s_only == 'true' && steps.k8s-preview.outputs.preview == 'true'
+        run: |
+          echo "Image unchanged: the E2E ran when it was built. Checking the preview health..."
+          for i in {1..5}; do
+            if RESPONSE=$(curl -sf --max-time 10 http://localhost:8080/v1/health) \
+              && echo "$RESPONSE" | jq -e '.status == true' > /dev/null; then
+              echo "$RESPONSE" | jq '{status, version}'
+              echo "✅ Preview is healthy"
+              exit 0
+            fi
+            echo "Attempt $i/5: preview not healthy yet, waiting 5s..."
+            sleep 5
+          done
+          echo "❌ Preview did not become healthy"
+          echo "${RESPONSE:-no response}" | jq '{status, services}' 2>/dev/null || true
+          exit 1
+
       - name: Clean up port forward
-        if: steps.check-k8s-only.outputs.k8s_only != 'true' && always()
+        if: (steps.check-k8s-only.outputs.k8s_only != 'true' || steps.k8s-preview.outputs.preview == 'true') && always()
         run: |
           echo "Cleaning up port-forward..."
           kill $PORT_FORWARD_PID 2>/dev/null || true
 
       - name: Promote to Stable
         id: promote
-        if: steps.check-k8s-only.outputs.k8s_only != 'true' && success()
+        if: (steps.check-k8s-only.outputs.k8s_only != 'true' || steps.k8s-preview.outputs.preview == 'true') && success()
         run: |
           echo "✅ Tests passed! Promoting to stable..."
 
@@ -315,7 +452,7 @@ jobs:
           kubectl argo rollouts status rmi -n rmi --timeout=5m
 
       - name: Rollback on Failure
-        if: steps.check-k8s-only.outputs.k8s_only != 'true' && failure()
+        if: (steps.check-k8s-only.outputs.k8s_only != 'true' || steps.k8s-preview.outputs.preview == 'true') && failure()
         run: |
           echo "❌ Deployment failed! Aborting rollout..."
 
@@ -349,11 +486,36 @@ jobs:
           echo "FAILURE_REASON=$FAILURE_REASON" >> $GITHUB_ENV
 
       - name: Create deployment summary
-        if: always() && steps.check-k8s-only.outputs.k8s_only != 'true'
+        if: always()
+        env:
+          K8S_ONLY: ${{ steps.check-k8s-only.outputs.k8s_only }}
+          PREVIEW: ${{ steps.k8s-preview.outputs.preview }}
         run: |
           echo "## 🚀 Staging Deployment" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Commit**: $SHORT_HASH" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$K8S_ONLY" = "true" ]; then
+            echo "**Image**: unchanged (only k8s/ changed: build skipped, manifests applied by ArgoCD)" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            if [ "${{ job.status }}" != "success" ]; then
+              echo "### ❌ Deployment Failed" >> $GITHUB_STEP_SUMMARY
+              echo "- ArgoCD sync, preview or health check failed" >> $GITHUB_STEP_SUMMARY
+              echo "- Preview aborted when one existed" >> $GITHUB_STEP_SUMMARY
+              echo "- Active service unchanged" >> $GITHUB_STEP_SUMMARY
+            elif [ "$PREVIEW" = "true" ]; then
+              echo "### ✅ Deployment Successful" >> $GITHUB_STEP_SUMMARY
+              echo "- Preview health check passed" >> $GITHUB_STEP_SUMMARY
+              echo "- Promoted to active service" >> $GITHUB_STEP_SUMMARY
+              echo "- Blue-green rollout complete" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "### ✅ Manifests applied" >> $GITHUB_STEP_SUMMARY
+              echo "- Pod template unchanged: no preview created, nothing to promote" >> $GITHUB_STEP_SUMMARY
+              echo "- Rollout Healthy" >> $GITHUB_STEP_SUMMARY
+            fi
+            exit 0
+          fi
+
           echo "**Image**: \`$IMAGE_NAME:$COMMIT_HASH@${DIGEST:0:12}...\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
@@ -396,9 +558,10 @@ jobs:
             });
 
       - name: Send Discord notification
-        if: always() && steps.check-k8s-only.outputs.k8s_only != 'true'
+        if: always() && (steps.check-k8s-only.outputs.k8s_only != 'true' || steps.k8s-preview.outputs.preview != 'false')
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          K8S_ONLY: ${{ steps.check-k8s-only.outputs.k8s_only }}
         run: |
           if [ -z "$DISCORD_WEBHOOK" ]; then
             echo "Discord webhook not configured, skipping notification"
@@ -421,6 +584,16 @@ jobs:
             STATUS_TEXT="Failed"
             COLOR="15158332"  # Red
             DESCRIPTION="${FAILURE_REASON}. Rollout aborted. Active service unchanged."
+          fi
+
+          IMAGE_FIELD="\`${IMAGE_NAME}:${COMMIT_HASH}\`"
+          if [ "$K8S_ONLY" = "true" ]; then
+            IMAGE_FIELD="unchanged (only k8s/ changed)"
+            if [ "${{ job.status }}" = "success" ]; then
+              DESCRIPTION="Only k8s/ changed: preview health check passed and deployment promoted to active service. Blue-green rollout complete."
+            else
+              DESCRIPTION="Only k8s/ changed: ArgoCD sync, preview or health check failed. Rollout aborted when a preview existed. Active service unchanged."
+            fi
           fi
 
           # Create Discord embed
@@ -448,7 +621,7 @@ jobs:
                 },
                 {
                   "name": "🐳 Image",
-                  "value": "\`${IMAGE_NAME}:${COMMIT_HASH}\`",
+                  "value": "${IMAGE_FIELD}",
                   "inline": false
                 }
               ],
