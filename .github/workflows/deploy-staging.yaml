@@ -244,8 +244,10 @@ jobs:
               -o jsonpath='{.status.stableRS}' 2>/dev/null || echo "")
             PAUSE_REASONS=$(kubectl get rollout rmi -n rmi \
               -o jsonpath='{.status.pauseConditions[*].reason}' 2>/dev/null || echo "")
+            ABORTED=$(kubectl get rollout rmi -n rmi \
+              -o jsonpath='{.status.abort}' 2>/dev/null || echo "")
 
-            echo "Attempt $i/120: generation=$GENERATION observed=$OBSERVED current=$CURRENT_HASH stable=$STABLE_RS pause=$PAUSE_REASONS"
+            echo "Attempt $i/120: generation=$GENERATION observed=$OBSERVED current=$CURRENT_HASH stable=$STABLE_RS pause=$PAUSE_REASONS abort=$ABORTED"
 
             if [[ -n "$GENERATION" && "$GENERATION" == "$OBSERVED" && -n "$CURRENT_HASH" ]]; then
               if [[ "$CURRENT_HASH" == "$STABLE_RS" ]]; then
@@ -281,21 +283,20 @@ jobs:
           fi
 
           # Only k8s/ changed, so the preview must run the image that is already
-          # stable. A different image means an earlier deploy with build was not
-          # promoted, and its image never passed the E2E of this run.
+          # stable. A different image means a deploy with build is in flight or
+          # stopped before promotion, and its image never passed the E2E of this
+          # run. Fail without aborting: that preview belongs to the other run.
           SPEC_IMAGE=$(kubectl get rollout rmi -n rmi \
             -o jsonpath='{.spec.template.spec.containers[0].image}')
           STABLE_IMAGE=$(kubectl get replicaset "rmi-${STABLE_RS}" -n rmi \
             -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "")
           if [[ -z "$STABLE_IMAGE" ]]; then
             echo "❌ Could not read the image of the stable ReplicaSet rmi-${STABLE_RS}; refusing to promote an unchecked image."
-            kubectl argo rollouts abort rmi -n rmi || true
             exit 1
           fi
           if [[ "$SPEC_IMAGE" != "$STABLE_IMAGE" ]]; then
             echo "❌ The preview image ($SPEC_IMAGE) is not the stable image ($STABLE_IMAGE)."
-            echo "An earlier deploy with a new image did not reach promotion. Push code or re-run that deploy so the E2E tests cover the image before it is promoted."
-            kubectl argo rollouts abort rmi -n rmi || true
+            echo "A deploy with a new image is in flight or did not reach promotion. Wait for it, push code or re-run it so the E2E tests cover the image before it is promoted."
             exit 1
           fi
 
