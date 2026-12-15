@@ -127,7 +127,11 @@ func main() {
 	// Initialize Mobilidade (vehicles / conductors / catalog)
 	services.InitVehicleService()
 	services.InitVehicleConductorService()
+	services.InitVehicleInspectionService()
 	services.InitMobilidadeCatalogService()
+	if config.AppConfig.HeimdallBaseURL == "" {
+		observability.Logger().Warn("HEIMDALL_BASE_URL is not set: the Mobilidade inspection routes (/v1/mobilidade/inspection) only accept callers with RMI admin privileges in the JWT")
+	}
 
 	// Initialize department service for department/UA queries
 	services.InitDepartmentService()
@@ -268,6 +272,15 @@ func main() {
 			mobilidade.GET("/vehicle-brands", handlers.GetMobilidadeVehicleBrands)
 			mobilidade.GET("/vehicle-models", handlers.GetMobilidadeVehicleModels)
 			mobilidade.GET("/vehicle-colors", handlers.GetMobilidadeVehicleColors)
+		}
+
+		// Mobilidade inspection (SEOP agents: admin, superadmin, cadmicro:admin, cadmicro:editor in Heimdall).
+		// Reads registrations of any citizen, so every call is audited by the handlers.
+		mobilidadeInspection := v1.Group("/mobilidade/inspection")
+		mobilidadeInspection.Use(middleware.AuthMiddleware(), middleware.RequireMobilidadeInspector())
+		{
+			mobilidadeInspection.GET("/people/:cpf", handlers.GetInspectionPerson)
+			mobilidadeInspection.GET("/vehicles", handlers.SearchInspectionVehiclesBySerial)
 		}
 
 		// Mobilidade catalog admin (protected)

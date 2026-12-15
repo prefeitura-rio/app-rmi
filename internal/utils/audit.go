@@ -61,6 +61,10 @@ const (
 	AuditResourceMemory               = "memory"
 	AuditResourcePet                  = "pet"
 	AuditResourceBirthDate            = "birth_date"
+
+	// SEOP inspection reads of Mobilidade (CadMicro) registrations of other citizens.
+	AuditResourceMobilidadeInspection       = "mobilidade_inspection"
+	AuditResourceMobilidadeInspectionSerial = "mobilidade_inspection_serial"
 )
 
 // AuditContext contains context information for audit logging
