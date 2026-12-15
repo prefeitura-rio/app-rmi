@@ -47,6 +47,8 @@ func TestOpenAPIV3Security(t *testing.T) {
 		{"get", "/config/channels", nil},
 		{"get", "/health", nil},
 		{"get", "/maintenance-request/{protocolo}", optionalBearer},
+		{"get", "/mobilidade/inspection/people/{cpf}", bearer},
+		{"get", "/mobilidade/inspection/vehicles", bearer},
 		{"get", "/notification-categories", nil},
 	} {
 		t.Run(tc.method+tc.path, func(t *testing.T) {

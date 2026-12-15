@@ -6366,6 +6366,162 @@
                 }
             }
         },
+        "/mobilidade/inspection/people/{cpf}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Para os agentes da SEOP (admin, superadmin, cadmicro:admin ou cadmicro:editor no Heimdall). Retorna os dados da pessoa e todos os equipamentos ativos vinculados ao CPF, como proprietário ou condutor aceito: identificação, URLs estáveis dos arquivos (a assinatura de leitura é feita pelo portal), condutores aceitos (se proprietário), proprietário (se condutor) e o alerta de número de série duplicado de cada equipamento. Cada consulta é registrada na auditoria.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "mobilidade"
+                ],
+                "summary": "Consultar pessoa e equipamentos (fiscalização SEOP)",
+                "parameters": [
+                    {
+                        "maxLength": 11,
+                        "minLength": 11,
+                        "type": "string",
+                        "description": "CPF da pessoa (11 dígitos)",
+                        "name": "cpf",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Pessoa e equipamentos",
+                        "schema": {
+                            "$ref": "#/definitions/models.InspectionPersonResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "CPF inválido",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Não autenticado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Sem perfil de fiscalização",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "A pessoa não tem equipamento ativo",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Erro interno",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Serviço de autorização indisponível",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "504": {
+                        "description": "Tempo esgotado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/mobilidade/inspection/vehicles": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Para os agentes da SEOP. Busca exata pelo número de série, normalizado (maiúsculas, só letras e dígitos: \"ab-123\" e \"AB123\" são o mesmo equipamento). Retorna todos os cadastros ativos com o proprietário, o histórico de cadastros excluídos e o nível de alerta de duplicidade (high, medium, info, none). O alerta é um indício a conferir (revenda sem baixa, erro de digitação ou possível furto), não uma prova. Número sem cadastro retorna 200 com a lista vazia. Cada consulta é registrada na auditoria.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "mobilidade"
+                ],
+                "summary": "Consultar equipamentos pelo número de série (fiscalização SEOP)",
+                "parameters": [
+                    {
+                        "maxLength": 40,
+                        "minLength": 4,
+                        "type": "string",
+                        "description": "Número de série (4 a 40 caracteres: letras, dígitos e hífen)",
+                        "name": "serial_number",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Cadastros do número de série",
+                        "schema": {
+                            "$ref": "#/definitions/models.InspectionSerialResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Número de série inválido",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Não autenticado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Sem perfil de fiscalização",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Erro interno",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Serviço de autorização indisponível",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    },
+                    "504": {
+                        "description": "Tempo esgotado",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/mobilidade/vehicle-brands": {
             "get": {
                 "security": [
@@ -9969,6 +10125,270 @@
                 },
                 "id": {
                     "type": "string"
+                }
+            }
+        },
+        "models.InspectionContact": {
+            "type": "object",
+            "properties": {
+                "cpf": {
+                    "type": "string"
+                },
+                "email": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                }
+            }
+        },
+        "models.InspectionPersonResponse": {
+            "type": "object",
+            "properties": {
+                "person": {
+                    "$ref": "#/definitions/models.InspectionContact"
+                },
+                "vehicles": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.InspectionVehicle"
+                    }
+                }
+            }
+        },
+        "models.InspectionPreviousRecord": {
+            "type": "object",
+            "properties": {
+                "brand_name": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "deleted_at": {
+                    "type": "string"
+                },
+                "model_name": {
+                    "type": "string"
+                },
+                "owner": {
+                    "$ref": "#/definitions/models.InspectionContact"
+                }
+            }
+        },
+        "models.InspectionSerialAlert": {
+            "type": "object",
+            "properties": {
+                "active_records": {
+                    "description": "ActiveRecords counts the non-deleted registrations that share the serial number.",
+                    "type": "integer"
+                },
+                "level": {
+                    "enum": [
+                        "high",
+                        "medium",
+                        "info",
+                        "none"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/models.InspectionSerialAlertLevel"
+                        }
+                    ]
+                }
+            }
+        },
+        "models.InspectionSerialAlertDetail": {
+            "type": "object",
+            "properties": {
+                "active_records": {
+                    "type": "integer"
+                },
+                "distinct_owners": {
+                    "type": "integer"
+                },
+                "level": {
+                    "enum": [
+                        "high",
+                        "medium",
+                        "info",
+                        "none"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/models.InspectionSerialAlertLevel"
+                        }
+                    ]
+                },
+                "low_confidence": {
+                    "description": "LowConfidence marks serial numbers that are probably junk (\"0000\", a single\nrepeated character) or are shared by more than 5 active registrations.",
+                    "type": "boolean"
+                }
+            }
+        },
+        "models.InspectionSerialAlertLevel": {
+            "type": "string",
+            "enum": [
+                "high",
+                "medium",
+                "info",
+                "none"
+            ],
+            "x-enum-varnames": [
+                "InspectionAlertHigh",
+                "InspectionAlertMedium",
+                "InspectionAlertInfo",
+                "InspectionAlertNone"
+            ]
+        },
+        "models.InspectionSerialRecord": {
+            "type": "object",
+            "properties": {
+                "brand_name": {
+                    "type": "string"
+                },
+                "color": {
+                    "type": "string"
+                },
+                "conductors_count": {
+                    "type": "integer"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "display_name": {
+                    "type": "string"
+                },
+                "first_registered": {
+                    "description": "FirstRegistered marks the oldest active registration of the serial number, the one\nmost likely to belong to the legitimate owner (compare with the invoice).",
+                    "type": "boolean"
+                },
+                "model_name": {
+                    "type": "string"
+                },
+                "owner": {
+                    "$ref": "#/definitions/models.InspectionContact"
+                },
+                "registration_number": {
+                    "type": "string",
+                    "example": "RJ-E-000001"
+                },
+                "serial_number": {
+                    "type": "string"
+                },
+                "vehicle_id": {
+                    "type": "string"
+                },
+                "vehicle_type": {
+                    "$ref": "#/definitions/models.VehicleType"
+                }
+            }
+        },
+        "models.InspectionSerialResponse": {
+            "type": "object",
+            "properties": {
+                "alert": {
+                    "$ref": "#/definitions/models.InspectionSerialAlertDetail"
+                },
+                "previous_records": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.InspectionPreviousRecord"
+                    }
+                },
+                "records": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.InspectionSerialRecord"
+                    }
+                },
+                "serial_number_normalized": {
+                    "type": "string"
+                },
+                "truncated": {
+                    "description": "Truncated is true when the serial number has more registrations than the ones\nreturned (the search is capped).",
+                    "type": "boolean"
+                }
+            }
+        },
+        "models.InspectionVehicle": {
+            "type": "object",
+            "properties": {
+                "brand_name": {
+                    "type": "string"
+                },
+                "color": {
+                    "type": "string"
+                },
+                "conductors": {
+                    "description": "Conductors are the accepted conductors; set when the person is the owner.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/models.InspectionContact"
+                    }
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "display_name": {
+                    "type": "string"
+                },
+                "has_invoice": {
+                    "type": "boolean"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "invoice_photo_file_name": {
+                    "type": "string"
+                },
+                "invoice_photo_url": {
+                    "type": "string",
+                    "x-nullable": true
+                },
+                "model_name": {
+                    "type": "string"
+                },
+                "owner": {
+                    "description": "Owner is set when the person is a conductor of the vehicle.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/models.InspectionContact"
+                        }
+                    ],
+                    "x-nullable": true
+                },
+                "registration_number": {
+                    "type": "string",
+                    "example": "RJ-E-000001"
+                },
+                "role": {
+                    "$ref": "#/definitions/models.VehicleRole"
+                },
+                "serial_alert": {
+                    "$ref": "#/definitions/models.InspectionSerialAlert"
+                },
+                "serial_number": {
+                    "type": "string"
+                },
+                "serial_number_photo_file_name": {
+                    "type": "string"
+                },
+                "serial_number_photo_url": {
+                    "description": "File URLs are the stable object URLs (not signed); the portal signs the read.",
+                    "type": "string"
+                },
+                "vehicle_photo_file_name": {
+                    "type": "string"
+                },
+                "vehicle_photo_url": {
+                    "type": "string"
+                },
+                "vehicle_type": {
+                    "$ref": "#/definitions/models.VehicleType"
                 }
             }
         },

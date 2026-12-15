@@ -21,6 +21,7 @@ Guia para quem está de plantão quando o RMI dá problema: o que o serviço faz
 - Salesforce (client de serviço do Keycloak): webhook `POST /v1/webhooks/salesforce/cidadao`.
 - Público sem login: `GET /v1/maintenance-request/{protocolo}`, listas de opções, `/v1/health`.
 - Administradores (grupo `ADMIN_GROUP`) e clients de serviço confiáveis (`TRUSTED_SERVICE_CLIENTS`): rotas `/v1/admin/...`.
+- **Agentes da SEOP (portal-interno)**: `GET /v1/mobilidade/inspection/people/{cpf}` e `GET /v1/mobilidade/inspection/vehicles?serial_number=` (fiscalização da Mobilidade). Exigem `admin`, `superadmin`, `cadmicro:admin` ou `cadmicro:editor` no Heimdall (ou admin do RMI no JWT). Toda consulta é gravada na auditoria (`audit_logs`, ação `READ`, recursos `mobilidade_inspection` e `mobilidade_inspection_serial`).
 - **app-go-api** (service account do Keycloak, com o `azp` em `TRUSTED_SERVICE_CLIENTS`): chama `GET /v1/cpf-secretaria/{cpf}` (rota com `RequireOwnCPF`, que aceita o client de serviço confiável). O RMI **não chama** o go-api: ele é consumidor, não dependência. Se o `azp` dele sair de `TRUSTED_SERVICE_CLIENTS`, as chamadas dele passam a receber 403.
 
 **De quem depende**
@@ -29,6 +30,7 @@ Guia para quem está de plantão quando o RMI dá problema: o que o serviço faz
 |---|---|---|
 | **MongoDB** (Bitnami, réplica de 3 nós no namespace `rmi`; banco `rmi`) | Persistência de tudo. Backup diário às 05:00 UTC (CronJob de dump) no bucket `rmi-backups` (`rmi-backups-staging` em staging). | `/v1/health` responde 500 → readiness e liveness falham → pods da API saem do Service e reiniciam. O worker entra em **modo degradado** e para de consumir filas. |
 | **Redis / Valkey** (release `redis` no namespace `rmi`; Service alias `redis-valkey`) | Cache de leitura, buffer de escrita, filas do sync worker, DLQ, locks, rate limit. | `/v1/health` responde 500 → API fora. Escritas não chegam ao Mongo. |
+| **Heimdall** (`HEIMDALL_BASE_URL`) | Papéis dos agentes da SEOP nas rotas `/v1/mobilidade/inspection/...` (`GET /api/v1/users/me` com o JWT do agente; resposta em cache por 60 s, negativa por 10 s). | Essas duas rotas respondem 503 (falha fechada: nada é liberado). O resto da API segue. Sem a variável, só admins do RMI no JWT passam. |
 | **Keycloak** (Identidade Carioca) | Emite os JWTs. O gateway (Cerbos/Heimdall) valida o token; a API lê as claims, e só a rota pública de chamados verifica a assinatura pelo JWKS de `JWT_ISSUER_URL`. | Login quebra (401 em tudo que é autenticado). Com o JWKS fora, a consulta por protocolo cai para a visão pública (sem erro). |
 | **Salesforce CRM** (`SALESFORCE_BASE_URL`, via Mule) | Sincronização de cadastro no login, push de alterações, proxies de consentimento/exportação/anonimização/chamados, webhook de entrada. | `/v1/auth/validate` responde 502; jobs `salesforce_push` vão para retry e depois DLQ. O resto da API segue. |
 | **WhatsApp (Wetalkie)** ou **Salesforce Marketing Cloud** (`VERIFICATION_PROVIDER`) | Envio do código de verificação de telefone. | Validação de telefone falha; o resto segue. |
@@ -223,6 +225,7 @@ O RMI não tem credencial própria no Salesforce: todas as chamadas usam o **JWT
 
 - **MongoDB**: health 500 e pods da API reiniciando; worker em modo degradado (as filas acumulam no Redis e drenam quando o Mongo volta). Não reinicie o worker em laço; acompanhe o tamanho das filas. Restauração de dados: dumps diários no bucket de backup (seção 1).
 - **Redis**: API fora (health 500). Filas e buffers de escrita ainda não gravados no Mongo dependem da persistência do Valkey: se ele voltar vazio, essas escritas se perdem. Registre o horário da queda e o tamanho das filas antes, se houver.
+- **Heimdall**: as rotas de fiscalização da Mobilidade respondem 503 (log `mobilidade inspection role lookup failed`); os agentes veem "serviço indisponível" no portal e voltam sozinhos quando ele responde (erros não entram no cache).
 - **MCP / Data Relay / WhatsApp / SFMC**: degradação parcial; veja a tabela da seção 1. Os jobs assíncronos seguem em retry e depois DLQ.
 
 ## 5. Deploy, em resumo
@@ -266,6 +269,7 @@ A configuração vem toda de variáveis de ambiente (`internal/config/config.go`
 | `SYNC_JOB_BEARER_ENCRYPTION_KEY` | vazio | Sem ela o JWT não é guardado nos jobs e `salesforce_push` não é enfileirado. |
 | `DATA_RELAY_BASE_URL` + `DATA_RELAY_API_KEY` | vazio | Sem os dois, e-mails de convite só vão para o log. |
 | `JWT_ISSUER_URL` | vazio | Sem ele, a consulta pública de chamados só mostra a visão pública (titular nunca destrava). Deve ser o `iss` exato do Keycloak. |
+| `HEIMDALL_BASE_URL` | vazio | Heimdall que confere os papéis `cadmicro:*` na fiscalização da Mobilidade. Vazio: só admins do RMI no JWT acessam `/v1/mobilidade/inspection/...`. |
 | `TRUSTED_SERVICE_CLIENTS` / `ADMIN_GROUP` | vazio / `heimdall-admin` | Quem tem privilégio de administrador ou de client de serviço. |
 | `AUDIT_LOGS_ENABLED` | `true` | Auditoria automática das escritas (coleção `audit_logs`). |
 | `TRACING_ENABLED` / `TRACING_ENDPOINT` | `false` / `localhost:4317` | Envio de traces OTLP ao SigNoz. |
