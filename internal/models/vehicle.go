@@ -158,6 +158,9 @@ type Vehicle struct {
 	VehicleType  VehicleType `bson:"vehicle_type" json:"vehicle_type"`
 	Color        string      `bson:"color" json:"color"`
 	SerialNumber string      `bson:"serial_number" json:"serial_number"`
+	// SerialNumberNormalized is the comparison form of serial_number (see
+	// NormalizeVehicleSerialNumber), indexed for the SEOP duplicate-serial lookups. Internal.
+	SerialNumberNormalized string `bson:"serial_number_normalized,omitempty" json:"-"`
 	// RegistrationNumber is a short wallet identifier generated on create (format RJ-E-XXXXXX). Not accepted in POST/PATCH.
 	RegistrationNumber   string  `bson:"registration_number" json:"registration_number" example:"RJ-E-000001"`
 	SerialNumberPhotoURL string  `bson:"serial_number_photo_url" json:"serial_number_photo_url"`
@@ -261,6 +264,11 @@ func (r *VehicleCreateRequest) Validate() error {
 		return fmt.Errorf("has_invoice is required")
 	}
 	r.NormalizeInvoiceFields()
+
+	r.SerialNumber = strings.TrimSpace(r.SerialNumber)
+	if err := ValidateVehicleSerialNumber(r.SerialNumber); err != nil {
+		return err
+	}
 
 	if !r.SelfDeclaration {
 		return fmt.Errorf("self_declaration must be true")
@@ -381,6 +389,13 @@ func (r *VehicleUpdateRequest) VehicleTypeProvided() bool {
 
 // Validate checks PATCH document rules against the current vehicle state.
 func (r *VehicleUpdateRequest) Validate(current *Vehicle) error {
+	if r.SerialNumber != nil {
+		trimmed := strings.TrimSpace(*r.SerialNumber)
+		if err := ValidateVehicleSerialNumber(trimmed); err != nil {
+			return err
+		}
+		r.SerialNumber = &trimmed
+	}
 	if r.SerialNumberPhotoURL != nil && !IsAllowedGCSURL(*r.SerialNumberPhotoURL) {
 		return fmt.Errorf("serial_number_photo_url must be an https GCS URL")
 	}

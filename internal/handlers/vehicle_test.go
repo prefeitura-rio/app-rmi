@@ -405,7 +405,7 @@ func TestUpdateVehicle_ConductorForbidden(t *testing.T) {
 	falseVal := false
 	created, err := services.VehicleServiceInstance.CreateVehicle(context.Background(), handlerOwnerCPF, &models.VehicleCreateRequest{
 		DisplayName: "Bike", BrandID: strPtr("brand_caloi"), ModelID: strPtr("model_e-vibe"),
-		Color: "Preto", SerialNumber: "SN", SerialNumberPhotoURL: "https://storage.googleapis.com/s.jpg", VehiclePhotoURL: "https://storage.googleapis.com/v.jpg",
+		Color: "Preto", SerialNumber: "SN-1", SerialNumberPhotoURL: "https://storage.googleapis.com/s.jpg", VehiclePhotoURL: "https://storage.googleapis.com/v.jpg",
 		HasInvoice: &falseVal, SelfDeclaration: true,
 	})
 	require.NoError(t, err)
@@ -435,7 +435,7 @@ func TestGetVehicle_AndDeleteVehicle_HTTP(t *testing.T) {
 	falseVal := false
 	created, err := services.VehicleServiceInstance.CreateVehicle(context.Background(), handlerOwnerCPF, &models.VehicleCreateRequest{
 		DisplayName: "Bike", BrandID: strPtr("brand_caloi"), ModelID: strPtr("model_e-vibe"),
-		Color: "Preto", SerialNumber: "SN", SerialNumberPhotoURL: "https://storage.googleapis.com/s.jpg", VehiclePhotoURL: "https://storage.googleapis.com/v.jpg",
+		Color: "Preto", SerialNumber: "SN-1", SerialNumberPhotoURL: "https://storage.googleapis.com/s.jpg", VehiclePhotoURL: "https://storage.googleapis.com/v.jpg",
 		HasInvoice: &falseVal, SelfDeclaration: true,
 	})
 	require.NoError(t, err)
@@ -469,7 +469,7 @@ func TestGetAndRemoveVehicleConductors_HTTP(t *testing.T) {
 	falseVal := false
 	created, err := services.VehicleServiceInstance.CreateVehicle(context.Background(), handlerOwnerCPF, &models.VehicleCreateRequest{
 		DisplayName: "Bike", BrandID: strPtr("brand_caloi"), ModelID: strPtr("model_e-vibe"),
-		Color: "Preto", SerialNumber: "SN", SerialNumberPhotoURL: "https://storage.googleapis.com/s.jpg", VehiclePhotoURL: "https://storage.googleapis.com/v.jpg",
+		Color: "Preto", SerialNumber: "SN-1", SerialNumberPhotoURL: "https://storage.googleapis.com/s.jpg", VehiclePhotoURL: "https://storage.googleapis.com/v.jpg",
 		HasInvoice: &falseVal, SelfDeclaration: true,
 	})
 	require.NoError(t, err)

@@ -226,6 +226,7 @@ func (s *VehicleService) CreateVehicle(ctx context.Context, cpf string, req *mod
 		VehicleType:               vehicleType,
 		Color:                     req.Color,
 		SerialNumber:              req.SerialNumber,
+		SerialNumberNormalized:    models.NormalizeVehicleSerialNumber(req.SerialNumber),
 		RegistrationNumber:        regNumber,
 		SerialNumberPhotoURL:      req.SerialNumberPhotoURL,
 		VehiclePhotoURL:           req.VehiclePhotoURL,
@@ -284,6 +285,7 @@ func (s *VehicleService) UpdateVehicle(ctx context.Context, cpf, vehicleID strin
 	}
 	if req.SerialNumber != nil {
 		update["serial_number"] = *req.SerialNumber
+		update["serial_number_normalized"] = models.NormalizeVehicleSerialNumber(*req.SerialNumber)
 	}
 	if req.SerialNumberPhotoURL != nil {
 		update["serial_number_photo_url"] = *req.SerialNumberPhotoURL
