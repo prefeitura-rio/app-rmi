@@ -1,152 +1,146 @@
 package e2e_test
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
-	"time"
+
+	"github.com/prefeitura-rio/app-rmi/internal/models"
 )
 
-// TestPhoneOptInOptOut tests the phone verification workflow
+// TestPhoneOptInOptOut tests the phone workflow: opt-in, lookup of the citizen bound
+// to the phone, the verification of a self-declared phone and opt-out.
+//
+// The only phone it touches is syntheticPhone. It ends opted out (the API cannot delete
+// a phone mapping), also when a step fails.
 func TestPhoneOptInOptOut(t *testing.T) {
-	baseURL := getBaseURL(t)
-	token := getAuthToken(t)
-	cpf := getTestCPF(t)
-	client := &http.Client{Timeout: 30 * time.Second}
+	api, cpf := authedClient(t)
+	phonePath := "/phone/" + syntheticPhone
 
-	// Generate unique phone number for this test
-	timestamp := time.Now().Unix()
-	phone := fmt.Sprintf("5521%09d", timestamp%1000000000)
-
-	t.Run("PhoneOptIn", func(t *testing.T) {
-		payload := map[string]string{
-			"telefone": phone,
-			"cpf":      cpf,
+	var channel, reason string
+	if !t.Run("ConfigOptions", func(t *testing.T) {
+		var channels models.ChannelsResponse
+		resp := api.call(t, http.MethodGet, "/config/channels", nil)
+		expectStatus(t, "GET /config/channels", resp, http.StatusOK)
+		resp.decode(t, &channels)
+		if len(channels.Channels) == 0 {
+			t.Fatalf("GET /config/channels returned no channel")
 		}
+		channel = channels.Channels[0].Code
 
-		body, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatalf("Failed to marshal payload: %v", err)
+		var reasons models.OptOutReasonsResponse
+		resp = api.call(t, http.MethodGet, "/config/opt-out-reasons", nil)
+		expectStatus(t, "GET /config/opt-out-reasons", resp, http.StatusOK)
+		resp.decode(t, &reasons)
+		if len(reasons.Reasons) == 0 {
+			t.Fatalf("GET /config/opt-out-reasons returned no reason")
 		}
+		reason = reasons.Reasons[0].Code
+	}) {
+		t.FailNow()
+	}
 
-		req, err := http.NewRequest("POST", baseURL+"/phone/opt-in", bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("Failed to create request: %v", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		// Accept 200 (success) or 409 (already opted in)
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("Expected status 200 or 409, got %d. Body: %s", resp.StatusCode, string(body))
+	// The phone is opted out at the start (and, by the cleanup below, at the end).
+	optedOut := true
+	optOut := func(t *testing.T) models.OptOutResponse {
+		t.Helper()
+		resp := api.call(t, http.MethodPost, phonePath+"/opt-out", models.OptOutRequest{Channel: channel, Reason: reason})
+		expectStatus(t, "POST /phone/{phone}/opt-out", resp, http.StatusOK)
+		optedOut = true
+		var out models.OptOutResponse
+		resp.decode(t, &out)
+		return out
+	}
+	t.Cleanup(func() {
+		if !optedOut {
+			optOut(t)
 		}
 	})
 
-	t.Run("GetCPFFromPhone", func(t *testing.T) {
-		req, err := http.NewRequest("GET", baseURL+"/phone/"+phone+"/cpf", nil)
-		if err != nil {
-			t.Fatalf("Failed to create request: %v", err)
-		}
+	if !t.Run("PhoneOptIn", func(t *testing.T) {
+		resp := api.call(t, http.MethodPost, phonePath+"/opt-in", models.OptInRequest{CPF: cpf, Channel: channel})
+		expectStatus(t, "POST /phone/{phone}/opt-in", resp, http.StatusOK)
+		optedOut = false
 
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
+		// A run that died before its opt-out leaves the mapping active: "already_opted_in".
+		var out models.OptInResponse
+		resp.decode(t, &out)
+		if out.Status != "opted_in" && out.Status != "already_opted_in" {
+			t.Errorf("POST /phone/{phone}/opt-in: unexpected status %q", out.Status)
 		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("Expected status 200, got %d. Body: %s", resp.StatusCode, string(body))
-		}
+	}) {
+		t.FailNow()
+	}
 
-		var result map[string]interface{}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			t.Fatalf("Failed to decode response: %v", err)
-		}
+	t.Run("PhoneOptInIsIdempotent", func(t *testing.T) {
+		resp := api.call(t, http.MethodPost, phonePath+"/opt-in", models.OptInRequest{CPF: cpf, Channel: channel})
+		expectStatus(t, "POST /phone/{phone}/opt-in again", resp, http.StatusOK)
 
-		returnedCPF, ok := result["cpf"].(string)
-		if !ok || returnedCPF != cpf {
-			t.Errorf("Expected CPF %s, got %v", cpf, result["cpf"])
+		var out models.OptInResponse
+		resp.decode(t, &out)
+		if out.Status != "already_opted_in" {
+			t.Errorf("POST /phone/{phone}/opt-in again: expected status already_opted_in, got %q", out.Status)
+		}
+	})
+
+	t.Run("GetCitizenByPhone", func(t *testing.T) {
+		resp := api.call(t, http.MethodGet, phonePath+"/citizen", nil)
+		expectStatus(t, "GET /phone/{phone}/citizen", resp, http.StatusOK)
+
+		var out models.PhoneCitizenResponse
+		resp.decode(t, &out)
+		if !out.Found {
+			t.Fatalf("GET /phone/{phone}/citizen: the phone opted in with TEST_CPF found no citizen")
+		}
+		// The route is for the chatbot to confirm the citizen: the CPF comes masked.
+		if out.CPF == "" || out.CPF == cpf || !strings.Contains(out.CPF, "*") {
+			t.Errorf("GET /phone/{phone}/citizen: the CPF is not masked")
+		}
+	})
+
+	t.Run("PhoneStatusOptedIn", func(t *testing.T) {
+		resp := api.call(t, http.MethodGet, phonePath+"/status", nil)
+		expectStatus(t, "GET /phone/{phone}/status", resp, http.StatusOK)
+
+		var out models.PhoneStatusResponse
+		resp.decode(t, &out)
+		if !out.Found || out.OptedOut || out.Quarantined {
+			t.Errorf("GET /phone/{phone}/status after opt-in: found=%t opted_out=%t quarantined=%t", out.Found, out.OptedOut, out.Quarantined)
 		}
 	})
 
 	t.Run("UpdateSelfDeclaredPhone", func(t *testing.T) {
-		payload := map[string]string{
-			"telefone": phone,
+		// The route sends the verification code by WhatsApp or SMS, and nothing here may
+		// reach a provider of a deployed environment: only a run against an API with the
+		// providers off (scripts/run_e2e_local.sh) sets this.
+		if allowed, _ := strconv.ParseBool(os.Getenv("TEST_ALLOW_OTP_DISPATCH")); !allowed {
+			t.Skip("PUT /citizen/{cpf}/phone sends the verification code by WhatsApp or SMS: TEST_ALLOW_OTP_DISPATCH is not true, so it is not called")
 		}
 
-		body, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatalf("Failed to marshal payload: %v", err)
-		}
-
-		req, err := http.NewRequest("PUT", baseURL+"/citizen/"+cpf+"/phone", bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("Failed to create request: %v", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("Expected status 200 or 409, got %d. Body: %s", resp.StatusCode, string(body))
-		}
+		resp := api.call(t, http.MethodPut, "/citizen/"+cpf+"/phone", models.SelfDeclaredPhoneInput{
+			DDI: syntheticPhoneDDI, DDD: syntheticPhoneDDD, Valor: syntheticPhoneValor,
+		})
+		expectStatus(t, "PUT /citizen/{cpf}/phone", resp, http.StatusOK)
+		// The verification record it creates expires by itself (TTL index of phone_verifications).
 	})
 
 	t.Run("PhoneOptOut", func(t *testing.T) {
-		payload := map[string]string{
-			"telefone": phone,
-		}
-
-		body, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatalf("Failed to marshal payload: %v", err)
-		}
-
-		req, err := http.NewRequest("POST", baseURL+"/phone/opt-out", bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("Failed to create request: %v", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("Expected status 200, got %d. Body: %s", resp.StatusCode, string(body))
+		out := optOut(t)
+		if out.Status != "opted_out" {
+			t.Errorf("POST /phone/{phone}/opt-out: expected status opted_out, got %q", out.Status)
 		}
 	})
 
-	t.Run("VerifyOptOutStatus", func(t *testing.T) {
-		req, err := http.NewRequest("GET", baseURL+"/phone/"+phone+"/cpf", nil)
-		if err != nil {
-			t.Fatalf("Failed to create request: %v", err)
-		}
+	t.Run("PhoneStatusOptedOut", func(t *testing.T) {
+		resp := api.call(t, http.MethodGet, phonePath+"/status", nil)
+		expectStatus(t, "GET /phone/{phone}/status", resp, http.StatusOK)
 
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("Request failed: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		// After opt-out, should return 404
-		if resp.StatusCode != http.StatusNotFound {
-			body, _ := io.ReadAll(resp.Body)
-			t.Errorf("Expected status 404 after opt-out, got %d. Body: %s", resp.StatusCode, string(body))
+		var out models.PhoneStatusResponse
+		resp.decode(t, &out)
+		if !out.Found || !out.OptedOut {
+			t.Errorf("GET /phone/{phone}/status after opt-out: found=%t opted_out=%t", out.Found, out.OptedOut)
 		}
 	})
 }
