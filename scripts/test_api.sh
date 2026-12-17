@@ -2067,6 +2067,36 @@ else
     echo -e "${YELLOW}⚠️  Skipping mobilidade detail/update/delete tests (vehicle id unavailable)${NC}"
 fi
 
+# Mobilidade inspection (SEOP agents). The routes read registrations of ANY citizen, so a
+# plain citizen token must be refused (403) and no token at all must not pass (401/403). A
+# token with an inspection role or RMI admin privileges gets 200 (or 404 when the CPF has
+# no active vehicle); bad input is 400 for those and 403 for a citizen.
+check_inspection_status() {
+    local test_name="$1" path="$2" use_token="$3"
+    shift 3
+    local accepted=("$@") status
+    if [[ "$use_token" == "yes" && -n "$BEARER_TOKEN" ]]; then
+        status=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BEARER_TOKEN" "$API_BASE_URL$path" 2>/dev/null)
+    else
+        status=$(curl -s -o /dev/null -w "%{http_code}" "$API_BASE_URL$path" 2>/dev/null)
+    fi
+    for ok in "${accepted[@]}"; do
+        if [[ "$status" == "$ok" ]]; then
+            print_result "$test_name" "PASS" "Status: $status"
+            return
+        fi
+    done
+    print_result "$test_name" "FAIL" "Status: $status, expected one of: ${accepted[*]}"
+}
+
+echo -e "${BLUE}🔎 Testing Mobilidade inspection (SEOP) authorization...${NC}"
+check_inspection_status "Mobilidade Inspection Person Without Token" "/mobilidade/inspection/people/$CPF" no 401 403
+check_inspection_status "Mobilidade Inspection Serial Without Token" "/mobilidade/inspection/vehicles?serial_number=AB-1234" no 401 403
+check_inspection_status "Mobilidade Inspection Person Own CPF" "/mobilidade/inspection/people/$CPF" yes 200 403 404
+check_inspection_status "Mobilidade Inspection Person Invalid CPF" "/mobilidade/inspection/people/123" yes 400 403
+check_inspection_status "Mobilidade Inspection Serial Lookup" "/mobilidade/inspection/vehicles?serial_number=API-TEST-0000" yes 200 403
+check_inspection_status "Mobilidade Inspection Serial Invalid" "/mobilidade/inspection/vehicles?serial_number=ab" yes 400 403
+
 echo "=================================================="
 echo -e "${BLUE}📊 Test Results Summary:${NC}"
 echo -e "${GREEN}✅ Tests Passed: $TESTS_PASSED${NC}"

@@ -182,6 +182,11 @@ type Config struct {
 	AdminGroup            string   `json:"admin_group"`
 	TrustedServiceClients []string `json:"trusted_service_clients"`
 
+	// HeimdallBaseURL is the Heimdall API host used to resolve the roles of the
+	// caller on the Mobilidade inspection routes (cadmicro:admin / cadmicro:editor).
+	// Empty: only callers with RMI admin privileges in the JWT reach those routes.
+	HeimdallBaseURL string `json:"heimdall_base_url"`
+
 	// Index maintenance configuration
 	IndexMaintenanceInterval time.Duration `json:"index_maintenance_interval"`
 }
@@ -589,6 +594,7 @@ func LoadConfig() error {
 		// Authorization configuration
 		AdminGroup:            getEnvOrDefault("ADMIN_GROUP", "heimdall-admin"),
 		TrustedServiceClients: parseCommaSeparatedList(getEnvOrDefault("TRUSTED_SERVICE_CLIENTS", "")),
+		HeimdallBaseURL:       strings.TrimRight(strings.TrimSpace(getEnvOrDefault("HEIMDALL_BASE_URL", "")), "/"),
 
 		// Index maintenance configuration
 		IndexMaintenanceInterval: indexMaintenanceInterval,

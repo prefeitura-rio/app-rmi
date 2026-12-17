@@ -2414,6 +2414,7 @@ func ensureMobilidadeVehicleIndex(ctx context.Context, logger *zap.Logger) error
 	requiredNames := []string{
 		"idx_mobilidade_vehicles_owner_active",
 		"idx_mobilidade_vehicles_registration_number",
+		"idx_mobilidade_vehicles_serial_normalized",
 	}
 	requiredIndexes := []mongo.IndexModel{
 		// Wallet listing: vehicles owned by CPF that are not soft-deleted.
@@ -2430,6 +2431,15 @@ func ensureMobilidadeVehicleIndex(ctx context.Context, logger *zap.Logger) error
 				SetName("idx_mobilidade_vehicles_registration_number").
 				SetUnique(true).
 				SetPartialFilterExpression(bson.M{"deleted_at": nil}),
+		},
+		// SEOP inspection: every registration (active or soft-deleted, on purpose: the
+		// deleted ones are the history of the equipment) of one normalized serial number.
+		{
+			Keys: bson.D{
+				{Key: "serial_number_normalized", Value: 1},
+				{Key: "created_at", Value: 1},
+			},
+			Options: options.Index().SetName("idx_mobilidade_vehicles_serial_normalized"),
 		},
 	}
 	return createMissingIndexes(ctx, logger, AppConfig.MobilidadeVehicleCollection, collection, requiredIndexes, requiredNames)

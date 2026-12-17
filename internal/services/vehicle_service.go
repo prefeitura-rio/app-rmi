@@ -226,6 +226,7 @@ func (s *VehicleService) CreateVehicle(ctx context.Context, cpf string, req *mod
 		VehicleType:               vehicleType,
 		Color:                     req.Color,
 		SerialNumber:              req.SerialNumber,
+		SerialNumberNormalized:    models.NormalizeVehicleSerialNumber(req.SerialNumber),
 		RegistrationNumber:        regNumber,
 		SerialNumberPhotoURL:      req.SerialNumberPhotoURL,
 		VehiclePhotoURL:           req.VehiclePhotoURL,
@@ -284,6 +285,7 @@ func (s *VehicleService) UpdateVehicle(ctx context.Context, cpf, vehicleID strin
 	}
 	if req.SerialNumber != nil {
 		update["serial_number"] = *req.SerialNumber
+		update["serial_number_normalized"] = models.NormalizeVehicleSerialNumber(*req.SerialNumber)
 	}
 	if req.SerialNumberPhotoURL != nil {
 		update["serial_number_photo_url"] = *req.SerialNumberPhotoURL
@@ -771,6 +773,27 @@ func loadCitizenContactProfile(ctx context.Context, db *mongo.Database, dm *Data
 	if err != nil {
 		return "", "", ""
 	}
+
+	var sd models.SelfDeclaredData
+	var sdErr error
+	if dm != nil {
+		sdErr = dm.Read(ctx, cpf, config.AppConfig.SelfDeclaredCollection, "self_declared", &sd)
+	} else if db != nil {
+		sdErr = db.Collection(config.AppConfig.SelfDeclaredCollection).FindOne(ctx, bson.M{"cpf": cpf}).Decode(&sd)
+	}
+	if sdErr != nil {
+		return contactFieldsFromDocs(citizen, nil)
+	}
+	return contactFieldsFromDocs(citizen, &sd)
+}
+
+// contactFieldsFromDocs applies the contact precedence: the citizen document gives the
+// name (display name, social name, name), phone and e-mail; the self-declared document, when
+// present, overrides them with its non-empty values.
+func contactFieldsFromDocs(citizen *models.Citizen, sd *models.SelfDeclaredData) (name, phone, email string) {
+	if citizen == nil {
+		return "", "", ""
+	}
 	if citizen.NomeExibicao != nil && *citizen.NomeExibicao != "" {
 		name = *citizen.NomeExibicao
 	} else if citizen.NomeSocial != nil && *citizen.NomeSocial != "" {
@@ -783,14 +806,7 @@ func loadCitizenContactProfile(ctx context.Context, db *mongo.Database, dm *Data
 		email = *citizen.Email.Principal.Valor
 	}
 
-	var sd models.SelfDeclaredData
-	var sdErr error
-	if dm != nil {
-		sdErr = dm.Read(ctx, cpf, config.AppConfig.SelfDeclaredCollection, "self_declared", &sd)
-	} else if db != nil {
-		sdErr = db.Collection(config.AppConfig.SelfDeclaredCollection).FindOne(ctx, bson.M{"cpf": cpf}).Decode(&sd)
-	}
-	if sdErr == nil {
+	if sd != nil {
 		if sd.NomeExibicao != nil && *sd.NomeExibicao != "" {
 			name = *sd.NomeExibicao
 		}

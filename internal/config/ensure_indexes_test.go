@@ -184,6 +184,7 @@ func TestEnsureIndexes_CreatesRequiredIndexesIdempotently(t *testing.T) {
 	requireIndex(t, cfg.LegalEntityCollection, "idx_cnpj", true)
 	requireIndex(t, cfg.DepartmentCollection, "idx_department_cd_ua", true)
 	requireIndex(t, cfg.MobilidadeVehicleCollection, "idx_mobilidade_vehicles_registration_number", true)
+	requireIndex(t, cfg.MobilidadeVehicleCollection, "idx_mobilidade_vehicles_serial_normalized", false)
 	requireIndex(t, cfg.MobilidadeConductorCollection, "idx_mobilidade_conductors_vehicle_cpf_active", true)
 
 	// Lookup indexes of the phone flows (opt-in, quarantine, bind).
