@@ -155,6 +155,10 @@ test-e2e:
     @if [ -z "$TEST_CPF" ]; then echo "Error: TEST_CPF not set"; exit 1; fi
     go test -v ./tests/e2e/...
 
+# Run the E2E suite against a local API and sync worker (needs MongoDB and Redis: just start-deps)
+test-e2e-local:
+    ./scripts/run_e2e_local.sh
+
 # Run tests with a specific CPF and race detection
 test-cpf-race cpf:
     go test -race -v ./... -cpf={{cpf}}

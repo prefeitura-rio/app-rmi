@@ -3,7 +3,6 @@ package e2e_test
 import (
 	"encoding/json"
 	"net/http"
-	"os"
 	"testing"
 	"time"
 )
@@ -31,13 +30,4 @@ func TestHealth(t *testing.T) {
 	if !ok || !status {
 		t.Errorf("Expected status true, got %v", health["status"])
 	}
-}
-
-// getBaseURL retrieves the base URL from environment variable
-func getBaseURL(t *testing.T) string {
-	baseURL := os.Getenv("TEST_BASE_URL")
-	if baseURL == "" {
-		t.Skip("TEST_BASE_URL not set, skipping E2E test")
-	}
-	return baseURL
 }
